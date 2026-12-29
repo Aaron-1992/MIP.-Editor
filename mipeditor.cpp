@@ -21,6 +21,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #include <windows.h>
 #include <windowsx.h>
 #include <uxtheme.h>
@@ -32,10 +35,6 @@
 #include <string>
 #include <algorithm>
 #include "resource.h"
-
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0501
-#endif
 
 using std::vector;
 using std::max;
