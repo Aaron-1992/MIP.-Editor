@@ -17,19 +17,26 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
+      - uses: actions/setup-python@v5
         with:
-          update: true
-          install: mingw-w64-x86_64-toolchain
-      - shell: msys2 {0}
-        run: ./build.sh
+          python-version: '3.12'
+      - name: Install Zig cross-compiler
+        shell: bash
+        run: python -m pip install ziglang==0.17.1
+      - name: Build with Zig
+        shell: bash
+        run: |
+          mkdir -p .ci-bin
+          printf '%s\n' '#!/usr/bin/env bash' 'python -m ziglang "$@"' > .ci-bin/zig
+          chmod +x .ci-bin/zig
+          ZIG="$PWD/.ci-bin/zig" ./build.sh
       - name: Attach executable to GitHub Release
         if: github.event_name == 'workflow_dispatch'
-        shell: msys2 {0}
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.inputs.release_tag }}
-        run: gh release upload "$RELEASE_TAG" dist/MIPEditor.exe --clobber --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$env:RELEASE_TAG" "dist/MIPEditor.exe" --clobber --repo "$env:GITHUB_REPOSITORY"
       - uses: actions/upload-artifact@v4
         with:
           name: MIPEditor-windows-x64
