@@ -12,7 +12,10 @@ Windows 10 or 11. The executable is a native PE32+ Windows GUI application.
 
 Choose **File > Load Tileset...** and select a BMP or PNG image. Tiles are
 16x16 pixels, read left-to-right and then top-to-bottom. Tile indices are
-zero-based.
+zero-based. Loading a tileset opens a separate **Tiles** window with 48x48
+previews. Its grid preserves the PNG's original row and column order; use the
+window's horizontal and vertical scrollbars to reach every tile. **View >
+Tiles Window** reopens it after closing.
 
 There is deliberately no built-in tileset in this repository or release.
 PNG alpha transparency is preserved when tiles are drawn: transparent pixels
@@ -67,8 +70,11 @@ outside the current level are clipped.
   still supports editing; zoom in to return to integer zoom and camera
   panning. Home scrolls to the top-left. The mouse wheel scrolls the canvas
   without Ctrl.
-- The tileset selector uses large 48x48 previews (3x the source tiles), with
-  crisp nearest-neighbor scaling and pixel-beveled selection brackets.
+- The separate tiles window uses large 48x48 previews (3x the source tiles),
+  with crisp nearest-neighbor scaling and a white selection outline.
+- The right-hand layer panel pairs each layer with its visibility switch.
+  The active layer is white and says **ACTIVE**; other layers say **SELECT**.
+  Visibility switches show a checkbox and **ON** or **OFF** explicitly.
 - Grid toggle (`Ctrl+G`), undo (`Ctrl+Z`), select all (`Ctrl+A`), and clear
   selection (`Esc` or Delete).
 - Fullscreen (`F11`), BMP export (`Ctrl+E`), and a status bar showing the
@@ -78,10 +84,11 @@ outside the current level are clipped.
   Foreground. Undo history is bounded by memory use so very large levels can
   still be edited without allowing the history to grow without limit.
 
-The interface uses a dark navy/charcoal palette with copper, cyan, magenta,
-and green accents. Owner-drawn controls, hard-edged bevels, non-antialiased
-fonts, and buffered painting give it a pixel-art Amiga-inspired look without
-flicker. No built-in artwork is required; your tileset supplies the pixels.
+The interface uses a plain black, gray, and white workspace. Active tools and
+layers have high-contrast states rather than subtle color tints. Owner-drawn
+controls, hard-edged borders, non-antialiased fonts, and buffered painting keep
+the interface clear without flicker. No built-in artwork is required; your
+tileset supplies the pixels.
 
 ## Build from source
 

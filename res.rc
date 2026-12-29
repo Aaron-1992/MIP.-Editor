@@ -42,6 +42,8 @@ BEGIN
         MENUITEM "Zoom &Out\t-",     ID_VIEW_ZOUT
         MENUITEM "Zoom &Reset\t0",   ID_VIEW_ZRESET
         MENUITEM "Zoom to &Fit\tCtrl+0", ID_VIEW_FIT
+        MENUITEM SEPARATOR
+        MENUITEM "&Tiles Window",       ID_VIEW_TILES
     END
     POPUP "&Help"
     BEGIN

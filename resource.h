@@ -30,6 +30,7 @@
 #define ID_VIEW_ZOUT   4303
 #define ID_VIEW_ZRESET 4304
 #define ID_VIEW_FIT    4305
+#define ID_VIEW_TILES  4306
 
 #define ID_HELP_ABOUT 4401
 
