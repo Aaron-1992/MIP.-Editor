@@ -1,0 +1,8 @@
+build/
+dist/
+*.o
+*.obj
+*.exe
+.zig-cache/
+zig-cache/
+.DS_Store
