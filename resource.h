@@ -29,6 +29,7 @@
 #define ID_VIEW_ZIN    4302
 #define ID_VIEW_ZOUT   4303
 #define ID_VIEW_ZRESET 4304
+#define ID_VIEW_FIT    4305
 
 #define ID_HELP_ABOUT 4401
 
@@ -36,6 +37,10 @@
 #define IDD_NEW   201
 #define IDC_COLS  1001
 #define IDC_ROWS  1002
+#define IDC_PRESET_SMALL   1005
+#define IDC_PRESET_MEDIUM  1006
+#define IDC_PRESET_LARGE   1007
+#define IDC_PRESET_LABEL   1008
 
 // Control ids
 #define IDC_TOOL_BASE 5000   // +1..+6

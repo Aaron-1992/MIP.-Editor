@@ -29,22 +29,33 @@
 #include <windowsx.h>
 #include <uxtheme.h>
 #include <commdlg.h>
+#include <gdiplus.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <utility>
+#include <limits.h>
+#include <math.h>
 #include "resource.h"
 
 using std::vector;
 using std::max;
 using std::min;
+using namespace Gdiplus;
 
 // ----------------------------------------------------------------------------
 //  Constants & enums
 // ----------------------------------------------------------------------------
 static const int TILE = 16;                 // tile size in pixels
+static const int DEFAULT_COLS = 160;        // a useful level, not a tiny demo grid
+static const int DEFAULT_ROWS = 120;
+static const int MAX_LEVEL_DIM = 4096;
+// A maximum-size snapshot is 192 MiB.  Keep one such snapshot plus the
+// current level, while retaining as many ordinary undo steps as fit.
+static const size_t UNDO_MEMORY_BUDGET = 256u * 1024u * 1024u;
 enum Tool      { TOOL_PENCIL, TOOL_ERASER, TOOL_FILL, TOOL_PICK, TOOL_SELECT, TOOL_PART };
 enum LayerIdx  { L_BG = 0, L_MAIN = 1, L_FG = 2 };
 
@@ -91,8 +102,11 @@ static HPEN   g_hPenDark  = NULL;
 static COLORREF g_colText = COL_TEXT;
 
 // level state
-static int  g_cols = 40, g_rows = 23;
-static int  g_scale = 2;                       // screen px per tile = TILE*scale
+static int  g_cols = DEFAULT_COLS, g_rows = DEFAULT_ROWS;
+static int  g_scale = 2;                       // normal zoom: screen px per tile = TILE*scale
+static bool g_fitMode = false;                 // fractional overview for very large levels
+static double g_fitScale = 1.0;                // canvas pixels per source pixel in fit mode
+static RECT g_fitBounds = { 0, 0, 0, 0 };      // level bounds in canvas coordinates
 static int  g_activeLayer = L_MAIN;
 static bool g_vis[3] = { true, true, true };
 static Tool g_tool = TOOL_PENCIL;
@@ -101,11 +115,14 @@ static bool g_showGrid = true;
 static bool g_dirty = false;
 static bool g_fullscreen = false;
 static DWORD g_savedStyle = 0;
+static RECT g_windowedRect = { 0, 0, 1600, 1000 };
 
 static vector<int> g_layer[3];                // each length cols*rows, -1 = empty
 static int  g_tileCount = 0, g_tileCols = 0, g_tileRows = 0;
-static vector<HBITMAP> g_tiles;               // 16x16 DDBs
+static vector<HBITMAP> g_tiles;               // 16x16 fallback DDBs
 static HBITMAP g_srcBmp = NULL;
+static Bitmap* g_srcImage = NULL;              // original image, including alpha
+static Bitmap* g_srcRGBA = NULL;               // ARGB copy used by direct pixel rendering
 static char g_tilesetPath[MAX_PATH] = { 0 };
 static char g_levelPath[MAX_PATH]   = { 0 };
 
@@ -135,8 +152,9 @@ static const size_t UNDO_MAX = 80;
 static ULONG_PTR g_gdiToken = 0;
 
 // forward declarations (defined further below)
-static HBITMAP LoadPNGViaGDI(const char* path);
+static bool LoadPNGViaGDI(const char* path);
 static void UpdateScrollInfo(HWND h);
+static void FitLevelToCanvas();
 static void UpdatePaletteScroll(HWND h);
 
 // file dialog filters
@@ -158,7 +176,11 @@ static bool LabelLine(const char* line, const char* label) {
     return *p == 0 || *p == '\r' || *p == '\n';
 }
 static bool ValidTile(int v) {
-    return v >= 0 && v < g_tileCount && v < (int)g_tiles.size() && g_tiles[v] != NULL;
+    if (v < 0 || v >= g_tileCount) return false;
+    // The original GDI+ image is sufficient for alpha-aware drawing even if
+    // an optional fallback HBITMAP could not be created for one tile.
+    if (g_srcImage) return true;
+    return v < (int)g_tiles.size() && g_tiles[v] != NULL;
 }
 static void SetPath(char* dest, const char* src) {
     if (!dest) return;
@@ -171,6 +193,41 @@ static void SetPath(char* dest, const char* src) {
     dest[MAX_PATH - 1] = 0;
 }
 static int cellSize() { return TILE * g_scale; }
+
+static RECT LevelToCanvasRect(int x, int y, int w, int h) {
+    if (g_fitMode) {
+        double left = g_fitBounds.left + x * TILE * g_fitScale;
+        double top = g_fitBounds.top + y * TILE * g_fitScale;
+        double right = g_fitBounds.left + (x + w) * TILE * g_fitScale;
+        double bottom = g_fitBounds.top + (y + h) * TILE * g_fitScale;
+        RECT r = { (int)floor(left), (int)floor(top), (int)ceil(right), (int)ceil(bottom) };
+        if (r.right <= r.left) r.right = r.left + 1;
+        if (r.bottom <= r.top) r.bottom = r.top + 1;
+        return r;
+    }
+    int cell = cellSize();
+    RECT r = { x * cell - g_scrollX, y * cell - g_scrollY,
+               (x + w) * cell - g_scrollX, (y + h) * cell - g_scrollY };
+    return r;
+}
+
+static bool CanvasToLevelCell(int mx, int my, int& cx, int& cy) {
+    if (g_fitMode) {
+        if (g_fitScale <= 0.0 || mx < g_fitBounds.left || my < g_fitBounds.top ||
+            mx >= g_fitBounds.right || my >= g_fitBounds.bottom) return false;
+        double sx = (mx - g_fitBounds.left) / g_fitScale;
+        double sy = (my - g_fitBounds.top) / g_fitScale;
+        cx = (int)(sx / TILE);
+        cy = (int)(sy / TILE);
+    } else {
+        int cell = cellSize();
+        int sx = mx + g_scrollX, sy = my + g_scrollY;
+        if (sx < 0 || sy < 0) return false;
+        cx = sx / cell;
+        cy = sy / cell;
+    }
+    return cx >= 0 && cy >= 0 && cx < g_cols && cy < g_rows;
+}
 
 // ----------------------------------------------------------------------------
 //  Pixel-art drawing helpers
@@ -216,9 +273,34 @@ static void PixelText(HDC hdc, const char* text, RECT r, COLORREF color,
     if (oldFont) SelectObject(hdc, oldFont);
 }
 
-static void DrawTile(HDC destination, HDC source, HBITMAP tile,
-                     int x, int y, int width, int height) {
-    if (!tile) return;
+static Graphics* CreateTileGraphics(HDC hdc) {
+    Graphics* graphics = Graphics::FromHDC(hdc);
+    if (graphics) {
+        graphics->SetCompositingMode(CompositingModeSourceOver);
+        graphics->SetCompositingQuality(CompositingQualityHighSpeed);
+        graphics->SetInterpolationMode(InterpolationModeNearestNeighbor);
+        graphics->SetPixelOffsetMode(PixelOffsetModeNone);
+    }
+    return graphics;
+}
+
+static void DrawTile(HDC destination, HDC source, int tileIndex,
+                     int x, int y, int width, int height, Graphics* graphics = NULL) {
+    if (!ValidTile(tileIndex)) return;
+    if (g_srcImage) {
+        if (graphics) {
+            int tx = tileIndex % g_tileCols;
+            int ty = tileIndex / g_tileCols;
+            graphics->DrawImage(g_srcImage, Rect(x, y, width, height),
+                                tx * TILE, ty * TILE, TILE, TILE, UnitPixel);
+        }
+        // Never route an alpha image through GetHBITMAP/SRCCOPY: that would
+        // silently flatten its transparent pixels.
+        return;
+    }
+    // Fallback for a BMP-only image when GDI+ is unavailable.
+    if (tileIndex >= (int)g_tiles.size() || !g_tiles[tileIndex]) return;
+    HBITMAP tile = g_tiles[tileIndex];
     HBITMAP old = (HBITMAP)SelectObject(source, tile);
     StretchBlt(destination, x, y, width, height, source, 0, 0, TILE, TILE, SRCCOPY);
     SelectObject(source, old);
@@ -309,10 +391,13 @@ static void UpdateStatus() {
     if (!g_hwndStatus) return;
     const char* toolname[6] = { "Pencil", "Eraser", "Fill", "Pick", "Select", "Paste" };
     const char* layname[3]  = { "Background", "Main", "Foreground" };
+    char zoom[40];
+    if (g_fitMode) snprintf(zoom, sizeof(zoom), "Fit %d%%", (int)(g_fitScale * 100.0 + 0.5));
+    else snprintf(zoom, sizeof(zoom), "%dx", g_scale);
     char s[300];
     snprintf(s, sizeof(s),
-        "Tool: %s | Layer: %s | Tile: %d/%d | Zoom: %dx | Cell: %d,%d | Tileset: %s%s",
-        toolname[g_tool], layname[g_activeLayer], g_curTile, g_tileCount, g_scale,
+        "Tool: %s | Layer: %s | Tile: %d/%d | Zoom: %s | Cell: %d,%d | Tileset: %s%s",
+        toolname[g_tool], layname[g_activeLayer], g_curTile, g_tileCount, zoom,
         g_hoverX, g_hoverY, g_tilesetPath[0] ? g_tilesetPath : "(none)",
         g_hasPart ? " | Part ready (click to stamp)" : "");
     SetWindowTextA(g_hwndStatus, s);
@@ -344,24 +429,43 @@ static int GetLayerVal(int L, int x, int y) {
 }
 
 static void AllocLevel() {
-    int n = g_cols * g_rows;
+    size_t n = (size_t)g_cols * (size_t)g_rows;
     for (int i = 0; i < 3; i++) g_layer[i].assign(n, -1);
 }
 
 // ----------------------------------------------------------------------------
 //  Undo
 // ----------------------------------------------------------------------------
+static size_t SnapshotBytes(const Snap& s) {
+    size_t bytes = 0;
+    for (int i = 0; i < 3; ++i) bytes += s.L[i].size() * sizeof(int);
+    return bytes;
+}
+
+static size_t UndoBytes() {
+    size_t bytes = 0;
+    for (size_t i = 0; i < g_undo.size(); ++i) bytes += SnapshotBytes(g_undo[i]);
+    return bytes;
+}
+
 static void PushUndo() {
+    size_t bytes = (size_t)g_cols * (size_t)g_rows * 3u * sizeof(int);
+    // Make room before copying a snapshot.  At the maximum level size one
+    // snapshot still fits in the budget, so large maps never lose undo
+    // altogether; older snapshots are simply discarded first.
+    while (!g_undo.empty() &&
+           (g_undo.size() >= UNDO_MAX || UndoBytes() + bytes > UNDO_MEMORY_BUDGET)) {
+        g_undo.erase(g_undo.begin());
+    }
     Snap s;
     for (int i = 0; i < 3; i++) s.L[i] = g_layer[i];
-    g_undo.push_back(s);
-    if (g_undo.size() > UNDO_MAX) g_undo.erase(g_undo.begin());
+    g_undo.push_back(std::move(s));
 }
 static void Undo() {
     if (g_undo.empty()) return;
-    Snap s = g_undo.back();
+    Snap s = std::move(g_undo.back());
     g_undo.pop_back();
-    for (int i = 0; i < 3; i++) g_layer[i] = s.L[i];
+    for (int i = 0; i < 3; i++) g_layer[i] = std::move(s.L[i]);
     g_dirty = true;
     InvalidateRect(g_hwndCanvas, NULL, FALSE);
     UpdateTitle(); UpdateStatus();
@@ -416,12 +520,15 @@ static HBITMAP LoadBMPFile(const char* path) {
     return hb;
 }
 
-static HBITMAP LoadImageFile(const char* path) {
-    // GDI+ handles BMP and PNG (including paletted BMPs).  The small BMP
-    // reader below is a fallback for systems where GDI+ is unavailable.
-    HBITMAP h = LoadPNGViaGDI(path);
-    if (h) return h;
-    return LoadBMPFile(path);
+static bool LoadImageFile(const char* path) {
+    // GDI+ handles BMP and PNG (including paletted images) without losing
+    // alpha.  The small BMP reader is only a fallback for systems where
+    // GDI+ is unavailable.
+    if (LoadPNGViaGDI(path)) return true;
+    HBITMAP h = LoadBMPFile(path);
+    if (!h) return false;
+    g_srcBmp = h;
+    return true;
 }
 
 static void FreeTiles() {
@@ -429,16 +536,26 @@ static void FreeTiles() {
     g_tiles.clear();
     g_tileCount = 0; g_tileCols = 0; g_tileRows = 0;
     if (g_srcBmp) { DeleteObject(g_srcBmp); g_srcBmp = NULL; }
+    if (g_srcImage) { delete g_srcImage; g_srcImage = NULL; }
+    if (g_srcRGBA) { delete g_srcRGBA; g_srcRGBA = NULL; }
 }
 
 static void SliceTiles(HBITMAP src) {
-    if (!src) return;
-    BITMAP bm; GetObject(src, sizeof(bm), &bm);
-    int w = bm.bmWidth, h = bm.bmHeight;
+    int w = 0, h = 0;
+    if (g_srcImage) {
+        w = g_srcImage->GetWidth();
+        h = g_srcImage->GetHeight();
+    } else {
+        if (!src) return;
+        BITMAP bm;
+        if (!GetObject(src, sizeof(bm), &bm)) return;
+        w = bm.bmWidth; h = bm.bmHeight;
+    }
     g_tileCols = w / TILE; g_tileRows = h / TILE;
     if (g_tileCols < 1 || g_tileRows < 1) return;
     g_tileCount = g_tileCols * g_tileRows;
     g_tiles.assign(g_tileCount, NULL);
+    if (g_srcImage) return; // DrawTile uses the original alpha image directly.
     HDC hdc = GetDC(NULL);
     HDC srcdc = CreateCompatibleDC(hdc);
     HDC dstdc = CreateCompatibleDC(hdc);
@@ -462,14 +579,12 @@ static void LoadTileset(const char* path) {
     SetPath(sourcePath, path);
     FreeTiles();
     g_tilesetPath[0] = 0;
-    HBITMAP src = LoadImageFile(sourcePath);
-    if (!src) {
+    if (!LoadImageFile(sourcePath)) {
         MessageBoxA(g_hwndMain, "Could not load tileset image.\nSupported: BMP (and PNG on most systems).",
                     "MIP Editor", MB_OK | MB_ICONERROR);
         return;
     }
-    g_srcBmp = src;
-    SliceTiles(src);
+    SliceTiles(g_srcBmp);
     if (g_tileCount == 0) {
         MessageBoxA(g_hwndMain, "Tileset contains no 16x16 tiles.", "MIP Editor", MB_OK | MB_ICONERROR);
         FreeTiles();
@@ -488,20 +603,17 @@ static void LoadTileset(const char* path) {
 //  Text (txt) save / load
 // ----------------------------------------------------------------------------
 static bool ReadBlock(FILE* f, int w, int h, vector<int>& out) {
-    if (w < 1 || h < 1) return false;
-    out.assign((size_t)w * h, -1);
-    char line[16384];
+    if (w < 1 || h < 1 || (size_t)w > (size_t)-1 / (size_t)h) return false;
+    out.assign((size_t)w * (size_t)h, -1);
+    // Do not use a fixed-size line buffer here: a 4096-column row can be
+    // tens of kilobytes long.  fscanf also accepts the existing whitespace-
+    // separated TXT format without imposing a new row-length limit.
     for (int y = 0; y < h; y++) {
-        if (!fgets(line, sizeof(line), f)) return false;
-        char* p = line;
         for (int x = 0; x < w; x++) {
-            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-            if (*p == 0) return false;
-            char* end = NULL;
-            long value = strtol(p, &end, 10);
-            if (end == p) return false;
-            out[(size_t)y * w + x] = (int)value;
-            p = end;
+            long value = 0;
+            if (fscanf(f, "%ld", &value) != 1 || value < INT_MIN || value > INT_MAX)
+                return false;
+            out[(size_t)y * (size_t)w + (size_t)x] = (int)value;
         }
     }
     return true;
@@ -546,7 +658,7 @@ static bool LoadLevel(const char* path) {
         return false;
     }
 
-    int cols = 40, rows = 23;
+    int cols = DEFAULT_COLS, rows = DEFAULT_ROWS;
     char tileset[MAX_PATH] = { 0 };
     vector<int> data[3];
     bool seen[3] = { false, false, false };
@@ -564,7 +676,7 @@ static bool LoadLevel(const char* path) {
             SetPath(tileset, p);
         } else if (LabelLine(line, "BG") || LabelLine(line, "MAIN") || LabelLine(line, "FG")) {
             int l = LabelLine(line, "BG") ? L_BG : (LabelLine(line, "MAIN") ? L_MAIN : L_FG);
-            if (cols < 1 || rows < 1 || cols > 4096 || rows > 4096 ||
+            if (cols < 1 || rows < 1 || cols > MAX_LEVEL_DIM || rows > MAX_LEVEL_DIM ||
                 !ReadBlock(f, cols, rows, data[l])) {
                 ok = false;
             } else {
@@ -574,11 +686,14 @@ static bool LoadLevel(const char* path) {
     }
     fclose(f);
     if (!ok || !seen[0] || !seen[1] || !seen[2] ||
-        cols < 1 || rows < 1 || cols > 4096 || rows > 4096) return false;
+        cols < 1 || rows < 1 || cols > MAX_LEVEL_DIM || rows > MAX_LEVEL_DIM ||
+        data[0].size() != (size_t)cols * (size_t)rows ||
+        data[1].size() != (size_t)cols * (size_t)rows ||
+        data[2].size() != (size_t)cols * (size_t)rows) return false;
 
     g_cols = cols;
     g_rows = rows;
-    for (int i = 0; i < 3; ++i) g_layer[i] = data[i];
+    for (int i = 0; i < 3; ++i) g_layer[i] = std::move(data[i]);
     g_undo.clear();
     if (tileset[0]) {
         SetPath(g_tilesetPath, tileset);
@@ -592,7 +707,7 @@ static bool LoadLevel(const char* path) {
     UpdateTitle();
     InvalidateRect(g_hwndCanvas, NULL, FALSE);
     InvalidateRect(g_hwndPalette, NULL, FALSE);
-    UpdateScrollInfo(g_hwndCanvas);
+    FitLevelToCanvas();
     UpdateStatus();
     return true;
 }
@@ -634,7 +749,7 @@ static bool LoadPart(const char* path) {
             ok = sscanf(line, "H %d", &h) == 1;
         } else if (LabelLine(line, "BG") || LabelLine(line, "MAIN") || LabelLine(line, "FG")) {
             int l = LabelLine(line, "BG") ? L_BG : (LabelLine(line, "MAIN") ? L_MAIN : L_FG);
-            if (w < 1 || h < 1 || w > 4096 || h > 4096 ||
+            if (w < 1 || h < 1 || w > MAX_LEVEL_DIM || h > MAX_LEVEL_DIM ||
                 !ReadBlock(f, w, h, data[l])) {
                 ok = false;
             } else {
@@ -643,11 +758,15 @@ static bool LoadPart(const char* path) {
         }
     }
     fclose(f);
-    if (!ok || !seen[0] || !seen[1] || !seen[2] || w < 1 || h < 1 || w > 4096 || h > 4096)
+    if (!ok || !seen[0] || !seen[1] || !seen[2] || w < 1 || h < 1 ||
+        w > MAX_LEVEL_DIM || h > MAX_LEVEL_DIM ||
+        data[0].size() != (size_t)w * (size_t)h ||
+        data[1].size() != (size_t)w * (size_t)h ||
+        data[2].size() != (size_t)w * (size_t)h)
         return false;
     g_part.w = w;
     g_part.h = h;
-    for (int i = 0; i < 3; ++i) g_part.L[i] = data[i];
+    for (int i = 0; i < 3; ++i) g_part.L[i] = std::move(data[i]);
     g_hasPart = true;
     SelectTool(TOOL_PART);
     return true;
@@ -725,37 +844,38 @@ static bool SaveDlg(char* out, const char* filter, const char* defext) {
 // ----------------------------------------------------------------------------
 //  BMP export (composite the 3 layers + background tile)
 // ----------------------------------------------------------------------------
-static bool WriteBMPFile(const char* path, HBITMAP hb) {
-    BITMAP bm; GetObject(hb, sizeof(bm), &bm);
-    int W = bm.bmWidth, H = bm.bmHeight;
-    BITMAPINFO bmi; memset(&bmi, 0, sizeof(bmi));
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = W;
-    bmi.bmiHeader.biHeight = -H;          // top-down read
-    bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
-    vector<unsigned char> buf((size_t)W * H * 4);
-    HDC hdc = GetDC(NULL);
-    if (!GetDIBits(hdc, hb, 0, H, buf.data(), &bmi, DIB_RGB_COLORS)) { ReleaseDC(NULL, hdc); return false; }
-    ReleaseDC(NULL, hdc);
-    // BMP export is opaque; do not leave undefined alpha bytes in 32bpp output.
-    for (size_t i = 3; i < buf.size(); i += 4) buf[i] = 255;
+static bool WriteBMPFile(const char* path, const unsigned char* bits, int W, int H) {
+    if (!bits || W < 1 || H < 1) return false;
+    size_t rowBytes = (size_t)W * 4;
+    size_t dataSize = rowBytes * (size_t)H;
+    size_t headerSize = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    if (dataSize > 0xFFFFFFFFu - headerSize) return false;
 
     FILE* f = fopen(path, "wb");
     if (!f) return false;
     BITMAPFILEHEADER bf;
+    memset(&bf, 0, sizeof(bf));
     bf.bfType = 0x4D42;
-    int rowBytes = W * 4;
-    int dataSize = rowBytes * H;
-    bf.bfSize = sizeof(bf) + sizeof(BITMAPINFOHEADER) + dataSize;
-    bf.bfReserved1 = 0; bf.bfReserved2 = 0;
-    bf.bfOffBits = sizeof(bf) + sizeof(BITMAPINFOHEADER);
-    fwrite(&bf, sizeof(bf), 1, f);
-    bmi.bmiHeader.biHeight = H;           // standard bottom-up in file
-    fwrite(&bmi.bmiHeader, sizeof(BITMAPINFOHEADER), 1, f);
-    for (int y = H - 1; y >= 0; y--)      // reverse to store bottom-up
-        fwrite(&buf[(size_t)y * rowBytes], 1, rowBytes, f);
-    fclose(f);
-    return true;
+    bf.bfSize = (DWORD)(headerSize + dataSize);
+    bf.bfOffBits = (DWORD)headerSize;
+    BITMAPINFOHEADER bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.biSize = sizeof(bi);
+    bi.biWidth = W;
+    bi.biHeight = H;                       // standard bottom-up in the file
+    bi.biPlanes = 1;
+    bi.biBitCount = 32;
+    bi.biCompression = BI_RGB;
+    bi.biSizeImage = (DWORD)dataSize;
+
+    bool ok = fwrite(&bf, sizeof(bf), 1, f) == 1 &&
+              fwrite(&bi, sizeof(bi), 1, f) == 1;
+    // The export DIB is top-down; BMP stores its rows bottom-up.
+    for (int y = H - 1; ok && y >= 0; --y) {
+        if (fwrite(bits + (size_t)y * rowBytes, 1, rowBytes, f) != rowBytes) ok = false;
+    }
+    if (fclose(f) != 0) ok = false;
+    return ok;
 }
 
 static void ExportBMP() {
@@ -763,9 +883,11 @@ static void ExportBMP() {
         MessageBoxA(g_hwndMain, "Load a tileset first.", "MIP Editor", MB_OK | MB_ICONINFORMATION);
         return;
     }
+    if (!g_srcImage && g_tilesetPath[0]) LoadPNGViaGDI(g_tilesetPath);
     char path[MAX_PATH] = { 0 };
     if (!SaveDlg(path, FILTER_BMP, "bmp")) return;
     int es = 2;
+    if (g_cols > 32767 / (TILE * es) || g_rows > 32767 / (TILE * es)) es = 1;
     int cell = TILE * es;
     if (g_cols > 32767 / cell || g_rows > 32767 / cell) {
         MessageBoxA(g_hwndMain, "Level is too large to export as one BMP.", "MIP Editor", MB_OK | MB_ICONERROR);
@@ -782,38 +904,64 @@ static void ExportBMP() {
     bmi.bmiHeader.biCompression = BI_RGB;
     void* bits = NULL;
     HDC hdc = GetDC(NULL);
-    HBITMAP hb = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-    if (!hb) {
-        ReleaseDC(NULL, hdc);
+    HBITMAP hb = hdc ? CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+    if (!hdc || !hb || !bits) {
+        if (hdc) ReleaseDC(NULL, hdc);
+        if (hb) DeleteObject(hb);
         MessageBoxA(g_hwndMain, "Could not allocate the export bitmap.", "MIP Editor", MB_OK | MB_ICONERROR);
         return;
     }
     HDC dst = CreateCompatibleDC(hdc);
     HDC src = CreateCompatibleDC(hdc);
+    if (!dst || !src) {
+        if (dst) DeleteDC(dst);
+        if (src) DeleteDC(src);
+        ReleaseDC(NULL, hdc);
+        DeleteObject(hb);
+        MessageBoxA(g_hwndMain, "Could not create the export device context.", "MIP Editor", MB_OK | MB_ICONERROR);
+        return;
+    }
     HGDIOBJ oldDst = SelectObject(dst, hb);
-    HGDIOBJ oldSrc = SelectObject(src, g_tiles[0]);
-    RECT all = { 0, 0, W, H };
-    FillRect(dst, &all, g_hbrCanvas);
+    HGDIOBJ oldSrc = g_tiles[0] ? SelectObject(src, g_tiles[0]) : NULL;
+    GdiFlush();
+    // Start with a transparent destination.  SourceCopy preserves the
+    // background tile's alpha; SourceOver then composites the layers.
+    memset(bits, 0, (size_t)W * (size_t)H * 4);
+    Graphics* exportGraphics = CreateTileGraphics(dst);
+    if (!exportGraphics || !g_srcImage) {
+        delete exportGraphics;
+        if (oldSrc) SelectObject(src, oldSrc);
+        SelectObject(dst, oldDst);
+        DeleteDC(src); DeleteDC(dst); ReleaseDC(NULL, hdc); DeleteObject(hb);
+        MessageBoxA(g_hwndMain, "Alpha-aware BMP export requires GDI+ image support.",
+                    "MIP Editor", MB_OK | MB_ICONERROR);
+        return;
+    }
     for (int y = 0; y < g_rows; y++) {
         for (int x = 0; x < g_cols; x++) {
             int sx = x * cell, sy = y * cell;
-            SelectObject(src, g_tiles[0]);
-            StretchBlt(dst, sx, sy, cell, cell, src, 0, 0, TILE, TILE, SRCCOPY);
+            exportGraphics->SetCompositingMode(CompositingModeSourceCopy);
+            DrawTile(dst, src, 0, sx, sy, cell, cell, exportGraphics);
+            exportGraphics->SetCompositingMode(CompositingModeSourceOver);
             for (int l = 0; l < 3; l++) {
                 int v = GetLayerVal(l, x, y);
                 if (g_vis[l] && ValidTile(v)) {
-                    SelectObject(src, g_tiles[v]);
-                    StretchBlt(dst, sx, sy, cell, cell, src, 0, 0, TILE, TILE, SRCCOPY);
+                    DrawTile(dst, src, v, sx, sy, cell, cell, exportGraphics);
                 }
             }
         }
     }
-    SelectObject(src, oldSrc);
+    if (exportGraphics) {
+        delete exportGraphics;
+        exportGraphics = NULL;
+    }
+    GdiFlush(); // finish GDI+ drawing before reading the DIB bytes
+    if (oldSrc) SelectObject(src, oldSrc);
     SelectObject(dst, oldDst);
     DeleteDC(src);
     DeleteDC(dst);
     ReleaseDC(NULL, hdc);
-    if (WriteBMPFile(path, hb)) {
+    if (WriteBMPFile(path, (const unsigned char*)bits, W, H)) {
         MessageBoxA(g_hwndMain, "Level exported as BMP.", "MIP Editor", MB_OK);
     } else {
         MessageBoxA(g_hwndMain, "Could not write the BMP file.", "MIP Editor", MB_OK | MB_ICONERROR);
@@ -827,6 +975,16 @@ static void ExportBMP() {
 static void UpdateScrollInfo(HWND h) {
     if (!h) return;
     RECT r; GetClientRect(h, &r);
+    if (g_fitMode) {
+        g_scrollX = g_scrollY = 0;
+        SCROLLINFO fitInfo; memset(&fitInfo, 0, sizeof(fitInfo));
+        fitInfo.cbSize = sizeof(fitInfo); fitInfo.fMask = SIF_ALL;
+        fitInfo.nMin = 0; fitInfo.nMax = 0; fitInfo.nPage = r.right; fitInfo.nPos = 0;
+        SetScrollInfo(h, SB_HORZ, &fitInfo, TRUE);
+        fitInfo.nPage = r.bottom;
+        SetScrollInfo(h, SB_VERT, &fitInfo, TRUE);
+        return;
+    }
     int cw = g_cols * cellSize(), ch = g_rows * cellSize();
     int maxX = max(0, cw - (int)r.right);
     int maxY = max(0, ch - (int)r.bottom);
@@ -838,6 +996,65 @@ static void UpdateScrollInfo(HWND h) {
     SetScrollInfo(h, SB_HORZ, &si, TRUE);
     si.nMax = ch > 0 ? ch - 1 : 0; si.nPage = r.bottom; si.nPos = g_scrollY;
     SetScrollInfo(h, SB_VERT, &si, TRUE);
+}
+
+static void FitLevelToCanvas() {
+    if (!g_hwndCanvas) return;
+    RECT r;
+    GetClientRect(g_hwndCanvas, &r);
+    int availableW = max(1, (int)r.right - 4);
+    int availableH = max(1, (int)r.bottom - 4);
+    double fitScale = min((double)availableW / (g_cols * TILE),
+                          (double)availableH / (g_rows * TILE));
+    fitScale = min(8.0, fitScale);
+    g_scrollX = g_scrollY = 0;
+    if (fitScale >= 1.0) {
+        // Keep ordinary levels on the original crisp integer-zoom renderer.
+        g_fitMode = false;
+        g_scale = max(1, min(8, (int)fitScale));
+    } else {
+        // Below 1x, use direct pixel sampling so even a 4096x4096 level can
+        // be seen in full instead of being clamped to an unusable 1x view.
+        g_fitMode = true;
+        g_fitScale = fitScale;
+        int drawW = max(1, (int)floor(g_cols * TILE * g_fitScale));
+        int drawH = max(1, (int)floor(g_rows * TILE * g_fitScale));
+        g_fitBounds.left = 2 + (availableW - drawW) / 2;
+        g_fitBounds.top = 2 + (availableH - drawH) / 2;
+        g_fitBounds.right = g_fitBounds.left + drawW;
+        g_fitBounds.bottom = g_fitBounds.top + drawH;
+    }
+    UpdateScrollInfo(g_hwndCanvas);
+    Repaint(g_hwndCanvas);
+    UpdateStatus();
+}
+
+static void RefreshCanvasView() {
+    UpdateScrollInfo(g_hwndCanvas);
+    Repaint(g_hwndCanvas);
+    UpdateStatus();
+}
+
+static void ZoomIn() {
+    if (g_fitMode) {
+        g_fitMode = false;
+        g_scale = 1;
+    } else {
+        g_scale = min(8, g_scale + 1);
+    }
+    RefreshCanvasView();
+}
+
+static void ZoomOut() {
+    // Fit is already the most zoomed-out view; leave it unchanged.
+    if (!g_fitMode) g_scale = max(1, g_scale - 1);
+    RefreshCanvasView();
+}
+
+static void ResetZoom() {
+    g_fitMode = false;
+    g_scale = 2;
+    RefreshCanvasView();
 }
 
 static void Layout() {
@@ -934,6 +1151,7 @@ static void Layout() {
 static void ToggleFullscreen() {
     g_fullscreen = !g_fullscreen;
     if (g_fullscreen) {
+        GetWindowRect(g_hwndMain, &g_windowedRect);
         g_savedStyle = GetWindowLongPtrA(g_hwndMain, GWL_STYLE);
         SetMenu(g_hwndMain, NULL);
         SetWindowLongPtrA(g_hwndMain, GWL_STYLE,
@@ -947,11 +1165,128 @@ static void ToggleFullscreen() {
         SetWindowLongPtrA(g_hwndMain, GWL_STYLE, g_savedStyle);
         SetMenu(g_hwndMain, g_hMenu);
         ShowWindow(g_hwndMain, SW_RESTORE);
-        SetWindowPos(g_hwndMain, HWND_TOP, 0, 0, 1200, 760, SWP_FRAMECHANGED);
+        int width = max(900, (int)(g_windowedRect.right - g_windowedRect.left));
+        int height = max(620, (int)(g_windowedRect.bottom - g_windowedRect.top));
+        SetWindowPos(g_hwndMain, HWND_TOP, g_windowedRect.left, g_windowedRect.top,
+            width, height, SWP_FRAMECHANGED);
     }
     Layout();
-    UpdateScrollInfo(g_hwndCanvas);
+    if (g_fitMode) FitLevelToCanvas();
+    else UpdateScrollInfo(g_hwndCanvas);
     InvalidateRect(g_hwndCanvas, NULL, FALSE);
+}
+
+// ----------------------------------------------------------------------------
+//  Fractional fit rendering
+// ----------------------------------------------------------------------------
+// Blend straight-alpha BGRA pixels using the SourceOver equation.  The fit
+// view needs this because a small level tile can cover only a fraction of a
+// screen pixel; GDI's SRCCOPY cannot represent that operation.
+static void BlendPixel(unsigned char* dst, const unsigned char* src) {
+    int sa = src[3], da = dst[3];
+    if (sa == 0) return;
+    if (sa == 255 || da == 0) {
+        dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = (unsigned char)sa;
+        return;
+    }
+    int outA = sa + (da * (255 - sa) + 127) / 255;
+    int denominator = 255 * outA;
+    for (int c = 0; c < 3; ++c) {
+        int value = (src[c] * sa * 255 + dst[c] * da * (255 - sa) + denominator / 2) / denominator;
+        dst[c] = (unsigned char)min(255, value);
+    }
+    dst[3] = (unsigned char)outA;
+}
+
+static void CompositeTilePixel(unsigned char* dst, int tileIndex, int localX, int localY,
+                               const BitmapData& data) {
+    if (!ValidTile(tileIndex)) return;
+    int tx = tileIndex % g_tileCols;
+    int ty = tileIndex / g_tileCols;
+    int px = tx * TILE + localX, py = ty * TILE + localY;
+    if (px < 0 || py < 0 || px >= (int)data.Width || py >= (int)data.Height) return;
+    long long offset = (long long)py * data.Stride + px * 4;
+    const unsigned char* src = (const unsigned char*)data.Scan0 + offset;
+    BlendPixel(dst, src);
+}
+
+static bool DrawFitLevel(HDC out, int width, int height) {
+    if (!g_srcRGBA || g_fitScale <= 0.0) return false;
+    BitmapData data;
+    Rect lockRect(0, 0, g_srcRGBA->GetWidth(), g_srcRGBA->GetHeight());
+    if (g_srcRGBA->LockBits(&lockRect, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok)
+        return false;
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = NULL;
+    HDC screen = GetDC(NULL);
+    HBITMAP dib = screen ? CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+    HDC dc = dib ? CreateCompatibleDC(screen) : NULL;
+    if (!dc || !bits) {
+        if (dc) DeleteDC(dc);
+        if (dib) DeleteObject(dib);
+        if (screen) ReleaseDC(NULL, screen);
+        g_srcRGBA->UnlockBits(&data);
+        return false;
+    }
+
+    HGDIOBJ old = SelectObject(dc, dib);
+    RECT all = { 0, 0, width, height };
+    FillRect(dc, &all, g_hbrCanvas);
+    unsigned char* pixels = (unsigned char*)bits;
+    int stride = width * 4;
+    int x0 = max(0, (int)g_fitBounds.left), y0 = max(0, (int)g_fitBounds.top);
+    int x1 = min(width, (int)g_fitBounds.right), y1 = min(height, (int)g_fitBounds.bottom);
+    for (int y = y0; y < y1; ++y) {
+        int sourceY = (int)((y - g_fitBounds.top) / g_fitScale);
+        if (sourceY < 0 || sourceY >= g_rows * TILE) continue;
+        int tileY = sourceY / TILE, localY = sourceY % TILE;
+        for (int x = x0; x < x1; ++x) {
+            int sourceX = (int)((x - g_fitBounds.left) / g_fitScale);
+            if (sourceX < 0 || sourceX >= g_cols * TILE) continue;
+            int tileX = sourceX / TILE, localX = sourceX % TILE;
+            unsigned char* dst = pixels + y * stride + x * 4;
+            dst[0] = GetBValue(COL_CANVAS);
+            dst[1] = GetGValue(COL_CANVAS);
+            dst[2] = GetRValue(COL_CANVAS);
+            dst[3] = 255;
+
+            CompositeTilePixel(dst, 0, localX, localY, data);
+            int levelIndex = tileY * g_cols + tileX;
+            for (int l = 0; l < 3; ++l) {
+                if (g_vis[l]) CompositeTilePixel(dst, g_layer[l][levelIndex], localX, localY, data);
+            }
+
+            // The part preview is composited over the level just as it is in
+            // the normal canvas path, including transparent part pixels.
+            if (g_tool == TOOL_PART && g_hasPart && g_hoverX >= 0 && g_hoverY >= 0) {
+                int partX = tileX - g_hoverX, partY = tileY - g_hoverY;
+                if (partX >= 0 && partY >= 0 && partX < g_part.w && partY < g_part.h) {
+                    CompositeTilePixel(dst, 0, localX, localY, data);
+                    for (int l = 0; l < 3; ++l) {
+                        if (!g_vis[l]) continue;
+                        int v = g_part.L[l][(size_t)partY * g_part.w + partX];
+                        CompositeTilePixel(dst, v, localX, localY, data);
+                    }
+                }
+            }
+        }
+    }
+    GdiFlush(); // make direct DIB writes visible to GDI before BitBlt
+    bool drawn = BitBlt(out, 0, 0, width, height, dc, 0, 0, SRCCOPY) != 0;
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    DeleteObject(dib);
+    ReleaseDC(NULL, screen);
+    g_srcRGBA->UnlockBits(&data);
+    return drawn;
 }
 
 // ----------------------------------------------------------------------------
@@ -988,58 +1323,92 @@ static void DrawCanvasContents(HDC out, HDC tileDC, int width, int height) {
     int firstRow = max(0, g_scrollY / cell);
     int lastCol = min(g_cols - 1, (int)((g_scrollX + width) / cell));
     int lastRow = min(g_rows - 1, (int)((g_scrollY + height) / cell));
-    HPEN oldGrid = (HPEN)SelectObject(out, g_hPenGrid);
+    bool fitDrawn = false;
+    if (g_fitMode) {
+        fitDrawn = DrawFitLevel(out, width, height);
+        if (!fitDrawn) {
+            g_fitMode = false; // use the normal renderer as a fallback
+            UpdateScrollInfo(g_hwndCanvas);
+        }
+    }
+    Graphics* tileGraphics = fitDrawn ? NULL : CreateTileGraphics(out);
 
+    if (!fitDrawn) {
+    // Draw the level with SourceOver compositing.  Transparent pixels in a
+    // layer now reveal the tiles underneath instead of becoming black.
     for (int y = firstRow; y <= lastRow; ++y) {
         for (int x = firstCol; x <= lastCol; ++x) {
             int sx = x * cell - g_scrollX;
             int sy = y * cell - g_scrollY;
             int i = y * g_cols + x;
-            // Tile zero is the mandatory base fill on every cell.
-            DrawTile(out, tileDC, g_tiles[0], sx, sy, cell, cell);
-            if (g_vis[L_BG]   && ValidTile(g_layer[L_BG][i]))   DrawTile(out, tileDC, g_tiles[g_layer[L_BG][i]],   sx, sy, cell, cell);
-            if (g_vis[L_MAIN] && ValidTile(g_layer[L_MAIN][i])) DrawTile(out, tileDC, g_tiles[g_layer[L_MAIN][i]], sx, sy, cell, cell);
-            if (g_vis[L_FG]   && ValidTile(g_layer[L_FG][i]))   DrawTile(out, tileDC, g_tiles[g_layer[L_FG][i]],   sx, sy, cell, cell);
-            if (g_showGrid) {
-                MoveToEx(out, sx, sy, NULL); LineTo(out, sx + cell, sy);
-                MoveToEx(out, sx, sy, NULL); LineTo(out, sx, sy + cell);
+            DrawTile(out, tileDC, 0, sx, sy, cell, cell, tileGraphics);
+            if (g_vis[L_BG]   && ValidTile(g_layer[L_BG][i]))   DrawTile(out, tileDC, g_layer[L_BG][i],   sx, sy, cell, cell, tileGraphics);
+            if (g_vis[L_MAIN] && ValidTile(g_layer[L_MAIN][i])) DrawTile(out, tileDC, g_layer[L_MAIN][i], sx, sy, cell, cell, tileGraphics);
+            if (g_vis[L_FG]   && ValidTile(g_layer[L_FG][i]))   DrawTile(out, tileDC, g_layer[L_FG][i],   sx, sy, cell, cell, tileGraphics);
+        }
+    }
+
+    // Draw the reusable-part preview with the same alpha-aware path.
+    if (g_tool == TOOL_PART && g_hasPart && g_hoverX >= 0 && g_hoverY >= 0) {
+        for (int py = 0; py < g_part.h; ++py) {
+            for (int px = 0; px < g_part.w; ++px) {
+                int dx = (g_hoverX + px) * cell - g_scrollX;
+                int dy = (g_hoverY + py) * cell - g_scrollY;
+                DrawTile(out, tileDC, 0, dx, dy, cell, cell, tileGraphics);
+                for (int l = 0; l < 3; ++l) {
+                    if (!g_vis[l]) continue;
+                    int v = g_part.L[l][(size_t)py * g_part.w + px];
+                    if (ValidTile(v)) DrawTile(out, tileDC, v, dx, dy, cell, cell, tileGraphics);
+                }
             }
         }
     }
-    SelectObject(out, oldGrid);
+    } // normal integer-zoom tile pass
+    if (tileGraphics) {
+        delete tileGraphics;
+        tileGraphics = NULL;
+    }
 
-    // A crisp border around the level, clipped by the canvas DC.
-    RECT bounds = { -g_scrollX, -g_scrollY,
-                    g_cols * cell - g_scrollX, g_rows * cell - g_scrollY };
+    // Grid and overlays are GDI drawing, done after the GDI+ tile pass.
+    if (g_showGrid && (!fitDrawn || g_fitScale * TILE >= 4.0)) {
+        HPEN oldGrid = (HPEN)SelectObject(out, g_hPenGrid);
+        if (fitDrawn) {
+            // At this scale the whole fitted level has a bounded number of
+            // visible cells, so drawing the grid does not reintroduce a
+            // 4096x4096 per-cell paint cost on a normal-sized canvas.
+            for (int y = 0; y < g_rows; ++y) {
+                for (int x = 0; x < g_cols; ++x) {
+                    RECT cr = LevelToCanvasRect(x, y, 1, 1);
+                    MoveToEx(out, cr.left, cr.top, NULL); LineTo(out, cr.right, cr.top);
+                    MoveToEx(out, cr.left, cr.top, NULL); LineTo(out, cr.left, cr.bottom);
+                }
+            }
+        } else {
+            for (int y = firstRow; y <= lastRow; ++y) {
+                for (int x = firstCol; x <= lastCol; ++x) {
+                    int sx = x * cell - g_scrollX;
+                    int sy = y * cell - g_scrollY;
+                    MoveToEx(out, sx, sy, NULL); LineTo(out, sx + cell, sy);
+                    MoveToEx(out, sx, sy, NULL); LineTo(out, sx, sy + cell);
+                }
+            }
+        }
+        SelectObject(out, oldGrid);
+    }
+
+    RECT bounds = LevelToCanvasRect(0, 0, g_cols, g_rows);
     PixelOutline(out, bounds, g_hPenDark);
 
     if (g_selW > 0 && g_selH > 0) {
-        RECT sr = { g_selX * cell - g_scrollX, g_selY * cell - g_scrollY,
-                    (g_selX + g_selW) * cell - g_scrollX,
-                    (g_selY + g_selH) * cell - g_scrollY };
+        RECT sr = LevelToCanvasRect(g_selX, g_selY, g_selW, g_selH);
         PixelSelection(out, sr);
         char label[64];
         snprintf(label, sizeof(label), "SELECT %d x %d", g_selW, g_selH);
         SelectionLabel(out, sr, label);
     }
 
-    // Show the actual reusable part under the cursor, not just an empty box.
     if (g_tool == TOOL_PART && g_hasPart && g_hoverX >= 0 && g_hoverY >= 0) {
-        for (int py = 0; py < g_part.h; ++py) {
-            for (int px = 0; px < g_part.w; ++px) {
-                int dx = (g_hoverX + px) * cell - g_scrollX;
-                int dy = (g_hoverY + py) * cell - g_scrollY;
-                DrawTile(out, tileDC, g_tiles[0], dx, dy, cell, cell);
-                for (int l = 0; l < 3; ++l) {
-                    if (!g_vis[l]) continue;
-                    int v = g_part.L[l][(size_t)py * g_part.w + px];
-                    if (ValidTile(v)) DrawTile(out, tileDC, g_tiles[v], dx, dy, cell, cell);
-                }
-            }
-        }
-        RECT pr = { g_hoverX * cell - g_scrollX, g_hoverY * cell - g_scrollY,
-                    (g_hoverX + g_part.w) * cell - g_scrollX,
-                    (g_hoverY + g_part.h) * cell - g_scrollY };
+        RECT pr = LevelToCanvasRect(g_hoverX, g_hoverY, g_part.w, g_part.h);
         PixelSelection(out, pr);
         char label[64];
         snprintf(label, sizeof(label), "PART %d x %d", g_part.w, g_part.h);
@@ -1080,7 +1449,7 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     }
 
     case WM_MBUTTONDOWN: {
-        if (g_drawing || g_selecting) return 0;
+        if (g_drawing || g_selecting || g_fitMode) return 0;
         g_panning = true;
         g_panOrigin.x = GET_X_LPARAM(lParam);
         g_panOrigin.y = GET_Y_LPARAM(lParam);
@@ -1103,10 +1472,8 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd);
         if (!ValidTile(0) || g_panning) return 0;
-        int cell = cellSize();
-        int cx = (GET_X_LPARAM(lParam) + g_scrollX) / cell;
-        int cy = (GET_Y_LPARAM(lParam) + g_scrollY) / cell;
-        if (cx < 0 || cy < 0 || cx >= g_cols || cy >= g_rows) return 0;
+        int cx = -1, cy = -1;
+        if (!CanvasToLevelCell(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), cx, cy)) return 0;
 
         if (g_tool == TOOL_PART) {
             StampPart(cx, cy);
@@ -1161,9 +1528,8 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         }
 
-        int cell = cellSize();
-        int cx = (mx + g_scrollX) / cell;
-        int cy = (my + g_scrollY) / cell;
+        int cx = -1, cy = -1;
+        CanvasToLevelCell(mx, my, cx, cy);
         bool changed = (cx != g_hoverX || cy != g_hoverY);
         g_hoverX = cx;
         g_hoverY = cy;
@@ -1213,19 +1579,19 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (GetKeyState(VK_CONTROL) < 0) {
-            if (delta > 0) g_scale = min(8, g_scale + 1);
-            else g_scale = max(1, g_scale - 1);
-        } else {
+            if (delta > 0) ZoomIn(); else ZoomOut();
+        } else if (!g_fitMode) {
             g_scrollY -= delta * cellSize() / WHEEL_DELTA;
+            UpdateScrollInfo(hwnd);
+            Repaint(hwnd);
+            UpdateStatus();
         }
-        UpdateScrollInfo(hwnd);
-        Repaint(hwnd);
-        UpdateStatus();
         return 0;
     }
 
     case WM_HSCROLL:
     case WM_VSCROLL: {
+        if (g_fitMode) return 0;
         int bar = (msg == WM_HSCROLL) ? SB_HORZ : SB_VERT;
         int* pv = (bar == SB_HORZ) ? &g_scrollX : &g_scrollY;
         SCROLLINFO si;
@@ -1318,6 +1684,8 @@ static void PaintPalette(HWND hwnd, HDC target, int width, int height) {
         SetStretchBltMode(out, COLORONCOLOR);
         int first = g_paletteScroll * cols;
         int last = min(g_tileCount, first + cols * visibleRows);
+
+        // Frames first, then alpha-blended images, then selection/index overlays.
         for (int t = first; t < last; ++t) {
             int cc = t % cols;
             int rr = t / cols - g_paletteScroll;
@@ -1325,12 +1693,27 @@ static void PaintPalette(HWND hwnd, HDC target, int width, int height) {
             int y = PALETTE_TOP + rr * (PALETTE_TILE + PALETTE_GAP);
             RECT frame = { x - 2, y - 2, x + PALETTE_TILE + 2, y + PALETTE_TILE + 2 };
             PixelBox(out, frame, t == g_curTile ? COL_TOOL_ACT : COL_TOOL, false);
-            DrawTile(out, tileDC, g_tiles[t], x, y, PALETTE_TILE, PALETTE_TILE);
-            if (t == g_curTile) {
-                PixelSelection(out, frame);
-            } else {
-                PixelOutline(out, frame, g_hPenDark);
-            }
+        }
+        Graphics* tileGraphics = CreateTileGraphics(out);
+        for (int t = first; t < last; ++t) {
+            int cc = t % cols;
+            int rr = t / cols - g_paletteScroll;
+            int x = PALETTE_PAD + cc * (PALETTE_TILE + PALETTE_GAP);
+            int y = PALETTE_TOP + rr * (PALETTE_TILE + PALETTE_GAP);
+            DrawTile(out, tileDC, t, x, y, PALETTE_TILE, PALETTE_TILE, tileGraphics);
+        }
+        if (tileGraphics) {
+            delete tileGraphics;
+            tileGraphics = NULL;
+        }
+        for (int t = first; t < last; ++t) {
+            int cc = t % cols;
+            int rr = t / cols - g_paletteScroll;
+            int x = PALETTE_PAD + cc * (PALETTE_TILE + PALETTE_GAP);
+            int y = PALETTE_TOP + rr * (PALETTE_TILE + PALETTE_GAP);
+            RECT frame = { x - 2, y - 2, x + PALETTE_TILE + 2, y + PALETTE_TILE + 2 };
+            if (t == g_curTile) PixelSelection(out, frame);
+            else PixelOutline(out, frame, g_hPenDark);
             char index[8];
             snprintf(index, sizeof(index), "%03d", t);
             RECT id = { x + 2, y + 2, x + 27, y + 15 };
@@ -1428,7 +1811,8 @@ static INT_PTR CALLBACK NewDlgProc(HWND h, UINT m, WPARAM wParam, LPARAM lParam)
         SetDlgItemInt(h, IDC_ROWS, buf[1], FALSE);
         SetDlgItemTextA(h, 1003, "COLUMNS // TILES");
         SetDlgItemTextA(h, 1004, "ROWS // TILES");
-        const int controls[] = { IDC_COLS, IDC_ROWS, IDOK, IDCANCEL, 1003, 1004 };
+        const int controls[] = { IDC_COLS, IDC_ROWS, IDOK, IDCANCEL, 1003, 1004, IDC_PRESET_LABEL,
+                                 IDC_PRESET_SMALL, IDC_PRESET_MEDIUM, IDC_PRESET_LARGE };
         for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); ++i) {
             HWND control = GetDlgItem(h, controls[i]);
             if (control) {
@@ -1452,11 +1836,22 @@ static INT_PTR CALLBACK NewDlgProc(HWND h, UINT m, WPARAM wParam, LPARAM lParam)
         return (LRESULT)(m == WM_CTLCOLORBTN ? g_hbrPanel : g_hbrPanelDark);
     }
     if (m == WM_COMMAND) {
-        if (LOWORD(wParam) == IDOK) {
+        int command = LOWORD(wParam);
+        if (command == IDC_PRESET_SMALL || command == IDC_PRESET_MEDIUM || command == IDC_PRESET_LARGE) {
+            int c = 160, r = 120;
+            if (command == IDC_PRESET_SMALL) { c = 80; r = 60; }
+            else if (command == IDC_PRESET_LARGE) { c = 320; r = 240; }
+            SetDlgItemInt(h, IDC_COLS, c, FALSE);
+            SetDlgItemInt(h, IDC_ROWS, r, FALSE);
+            return TRUE;
+        }
+        if (command == IDOK) {
             int c = GetDlgItemInt(h, IDC_COLS, NULL, FALSE);
             int r = GetDlgItemInt(h, IDC_ROWS, NULL, FALSE);
-            if (c < 1 || c > 4096 || r < 1 || r > 4096) {
-                MessageBoxA(h, "Columns and rows must be between 1 and 4096.", "MIP Editor", MB_OK | MB_ICONERROR);
+            if (c < 1 || c > MAX_LEVEL_DIM || r < 1 || r > MAX_LEVEL_DIM) {
+                char message[128];
+                snprintf(message, sizeof(message), "Columns and rows must be between 1 and %d.", MAX_LEVEL_DIM);
+                MessageBoxA(h, message, "MIP Editor", MB_OK | MB_ICONERROR);
                 return TRUE;
             }
             buf[0] = c; buf[1] = r;
@@ -1469,14 +1864,14 @@ static INT_PTR CALLBACK NewDlgProc(HWND h, UINT m, WPARAM wParam, LPARAM lParam)
 }
 
 static void DoNewLevel() {
-    int buf[2] = { g_cols, g_rows };
+    int buf[2] = { DEFAULT_COLS, DEFAULT_ROWS };
     if (DialogBoxParamA(g_hinst, MAKEINTRESOURCEA(IDD_NEW), g_hwndMain, NewDlgProc, (LPARAM)buf) == 1) {
         g_cols = buf[0]; g_rows = buf[1];
         AllocLevel();
         g_undo.clear();
         g_scrollX = g_scrollY = 0; g_selW = 0; g_dirty = false; g_levelPath[0] = 0;
-        UpdateTitle(); UpdateScrollInfo(g_hwndCanvas);
-        InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus();
+        UpdateTitle();
+        FitLevelToCanvas();
     }
 }
 
@@ -1627,7 +2022,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case WM_SIZE:
         Layout();
-        UpdateScrollInfo(g_hwndCanvas);
+        if (g_fitMode) FitLevelToCanvas();
+        else UpdateScrollInfo(g_hwndCanvas);
         Repaint(g_hwndCanvas);
         Repaint(hwnd);
         return 0;
@@ -1727,9 +2123,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         case ID_VIEW_GRID:  g_showGrid = !g_showGrid; Repaint(g_hwndCanvas); break;
 
         case ID_VIEW_FULL:    ToggleFullscreen(); break;
-        case ID_VIEW_ZIN:     g_scale = min(8, g_scale + 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); break;
-        case ID_VIEW_ZOUT:    g_scale = max(1, g_scale - 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); break;
-        case ID_VIEW_ZRESET:  g_scale = 2; UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); break;
+        case ID_VIEW_ZIN:     ZoomIn(); break;
+        case ID_VIEW_ZOUT:    ZoomOut(); break;
+        case ID_VIEW_ZRESET:  ResetZoom(); break;
+        case ID_VIEW_FIT:     FitLevelToCanvas(); break;
 
         case ID_HELP_ABOUT:
             MessageBoxA(hwnd,
@@ -1739,7 +2136,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 "Layers: Background / Main / Foreground (no parallax).\n"
                 "Middle-drag the canvas to move the camera.\n"
                 "Select a region, save it as a .txt part, reuse it later.\n\n"
-                "Shortcuts:  Ctrl+N/O/S/T  Ctrl+Z  F11  Ctrl+G  +/-/0  Esc",
+                "Shortcuts:  Ctrl+N/O/S/T  Ctrl+Z  F11  Ctrl+G  +/-/0  Ctrl+0=Fit  Esc",
                 "About - MIP Editor", MB_OK);
             break;
         }
@@ -1772,14 +2169,20 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             case 'Z': Undo(); return 0;
             case 'A': g_selX = 0; g_selY = 0; g_selW = g_cols; g_selH = g_rows; InvalidateRect(g_hwndCanvas, NULL, FALSE); return 0;
             case 'G': g_showGrid = !g_showGrid; InvalidateRect(g_hwndCanvas, NULL, FALSE); return 0;
+            case '0': FitLevelToCanvas(); return 0;
             }
         }
         switch (wParam) {
+        case VK_HOME:
+            g_scrollX = g_scrollY = 0;
+            UpdateScrollInfo(g_hwndCanvas);
+            Repaint(g_hwndCanvas);
+            return 0;
         case VK_F11: ToggleFullscreen(); return 0;
         case VK_ESCAPE: g_selW = 0; g_selH = 0; InvalidateRect(g_hwndCanvas, NULL, FALSE); return 0;
-        case VK_OEM_PLUS:  g_scale = min(8, g_scale + 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); return 0;
-        case VK_OEM_MINUS: g_scale = max(1, g_scale - 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); return 0;
-        case '0': g_scale = 2; UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); return 0;
+        case VK_OEM_PLUS:  ZoomIn(); return 0;
+        case VK_OEM_MINUS: ZoomOut(); return 0;
+        case '0': ResetZoom(); return 0;
         case '1': SelectLayer(L_BG);   return 0;
         case '2': SelectLayer(L_MAIN); return 0;
         case '3': SelectLayer(L_FG);   return 0;
@@ -1826,24 +2229,57 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 // ----------------------------------------------------------------------------
 //  GDI+ image loader (BMP and PNG, including paletted images)
 // ----------------------------------------------------------------------------
-#include <gdiplus.h>
-using namespace Gdiplus;
-static HBITMAP LoadPNGViaGDI(const char* path) {
+static Bitmap* MakeARGBCopy(Bitmap* source) {
+    if (!source) return NULL;
+    int w = source->GetWidth(), h = source->GetHeight();
+    if (w < 1 || h < 1) return NULL;
+    Bitmap* copy = new Bitmap(w, h, PixelFormat32bppARGB);
+    if (!copy || copy->GetLastStatus() != Ok) {
+        delete copy;
+        return NULL;
+    }
+    Graphics* graphics = Graphics::FromImage(copy);
+    if (!graphics) {
+        delete copy;
+        return NULL;
+    }
+    // SourceCopy is important here: SourceOver onto a new transparent image
+    // would lose the source alpha in some GDI+ versions.
+    graphics->Clear(Color(0, 0, 0, 0));
+    graphics->SetCompositingMode(CompositingModeSourceCopy);
+    graphics->SetInterpolationMode(InterpolationModeNearestNeighbor);
+    graphics->SetPixelOffsetMode(PixelOffsetModeNone);
+    Status status = graphics->DrawImage(source, Rect(0, 0, w, h),
+                                        0, 0, w, h, UnitPixel);
+    delete graphics;
+    if (status != Ok) {
+        delete copy;
+        return NULL;
+    }
+    return copy;
+}
+
+static bool LoadPNGViaGDI(const char* path) {
     wchar_t wp[MAX_PATH];
-    if (!ToWide(path, wp, MAX_PATH)) return NULL;
+    if (!ToWide(path, wp, MAX_PATH)) return false;
     Bitmap* bmp = Bitmap::FromFile(wp);
     if (!bmp || bmp->GetLastStatus() != Ok) {
         if (bmp) delete bmp;
-        return NULL;
+        return false;
     }
-    HBITMAP hb = NULL;
-    Color bg(255, 0, 0, 0);
-    if (bmp->GetHBITMAP(bg, &hb) != Ok) {
+    Bitmap* rgba = MakeARGBCopy(bmp);
+    if (!rgba) {
         delete bmp;
-        return NULL;
+        return false;
     }
-    delete bmp;
-    return hb;
+    // Keep both the original image for SourceOver drawing and an ARGB copy
+    // for direct pixel sampling in the fractional fit view.  Do not call
+    // GetHBITMAP here: it can discard the source alpha channel.
+    if (g_srcImage) { delete g_srcImage; g_srcImage = NULL; }
+    if (g_srcRGBA) { delete g_srcRGBA; g_srcRGBA = NULL; }
+    g_srcImage = bmp;
+    g_srcRGBA = rgba;
+    return true;
 }
 
 // ----------------------------------------------------------------------------
@@ -1907,7 +2343,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nS
 
     g_hwndMain = CreateWindowExA(0, "MIPEditor", "MIP Editor - Untitled",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1200, 760,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1600, 1000,
         NULL, g_hMenu, hInstance, NULL);
     if (!g_hwndMain) return 1;
 
@@ -1920,6 +2356,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nS
         { FVIRTKEY | FCONTROL, 'Z', ID_EDIT_UNDO },
         { FVIRTKEY | FCONTROL, 'A', ID_EDIT_SELECTALL },
         { FVIRTKEY | FCONTROL, 'G', ID_VIEW_GRID },
+        { FVIRTKEY | FCONTROL, '0', ID_VIEW_FIT },
         { FVIRTKEY, VK_F11, ID_VIEW_FULL },
         { FVIRTKEY, VK_ESCAPE, ID_EDIT_CLEARSEL },
         { FVIRTKEY, VK_DELETE, ID_EDIT_CLEARSEL },
@@ -1941,6 +2378,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nS
     AllocLevel();
     ShowWindow(g_hwndMain, nShowCmd);
     UpdateWindow(g_hwndMain);
+    FitLevelToCanvas();
 
     MSG msg;
     while (GetMessageA(&msg, NULL, 0, 0)) {
@@ -1951,6 +2389,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nS
     }
     if (g_hAccel) DestroyAcceleratorTable(g_hAccel);
 
+    FreeTiles(); // release GDI+ bitmaps before shutting down GDI+
     if (g_gdiToken) GdiplusShutdown(g_gdiToken);
     return (int)msg.wParam;
 }

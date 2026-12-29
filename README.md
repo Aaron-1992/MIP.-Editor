@@ -15,6 +15,15 @@ Choose **File > Load Tileset...** and select a BMP or PNG image. Tiles are
 zero-based.
 
 There is deliberately no built-in tileset in this repository or release.
+PNG alpha transparency is preserved when tiles are drawn: transparent pixels
+reveal the background and lower layers instead of becoming black. The same
+alpha-aware path is used by the palette and BMP export. BMP export writes a
+32-bit image and preserves transparent pixels instead of forcing them opaque.
+
+A new level starts at **160x120 tiles**. The New Level dialog also offers
+80x60, 160x120, and 320x240 presets, and accepts typed dimensions up to
+4096x4096. The editor opens with a larger default window; use the window
+maximize button or fullscreen for more canvas space.
 
 ## Editor rules
 
@@ -52,8 +61,12 @@ outside the current level are clipped.
   stamping tools.
 - Middle-drag on the canvas to move the camera. The hand cursor and mouse
   capture keep dragging smooth, even when the pointer leaves the window.
-- Zoom from 1x to 8x with the View menu, `+`/`-`, `0` to reset, or Ctrl+mouse
-  wheel. The mouse wheel scrolls the canvas without Ctrl.
+- Normal zoom runs from 1x to 8x with the View menu, `+`/`-`, `0` to reset,
+  or Ctrl+mouse wheel. **View > Zoom to Fit** (Ctrl+0) fits the entire level,
+  including fractional overviews for maps larger than the canvas. Fit view
+  still supports editing; zoom in to return to integer zoom and camera
+  panning. Home scrolls to the top-left. The mouse wheel scrolls the canvas
+  without Ctrl.
 - The tileset selector uses large 48x48 previews (3x the source tiles), with
   crisp nearest-neighbor scaling and pixel-beveled selection brackets.
 - Grid toggle (`Ctrl+G`), undo (`Ctrl+Z`), select all (`Ctrl+A`), and clear
@@ -62,7 +75,8 @@ outside the current level are clipped.
   current tool, layer, tile, zoom, and cell.
 - Keyboard tools: `B` pencil, `E` eraser, `F` fill, `I` picker, `S` select,
   `P` paste/stamp. Number keys `1`, `2`, and `3` select Background, Main, and
-  Foreground.
+  Foreground. Undo history is bounded by memory use so very large levels can
+  still be edited without allowing the history to grow without limit.
 
 The interface uses a dark navy/charcoal palette with copper, cyan, magenta,
 and green accents. Owner-drawn controls, hard-edged bevels, non-antialiased
