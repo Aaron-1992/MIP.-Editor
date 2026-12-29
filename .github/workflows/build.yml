@@ -1,8 +1,16 @@
 name: Build Windows executable
 
+permissions:
+  contents: write
+
 on:
   push:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing GitHub Release tag to attach the executable to
+        required: true
+        default: v1.0.0
 
 jobs:
   build:
@@ -15,6 +23,13 @@ jobs:
           install: mingw-w64-x86_64-toolchain
       - shell: msys2 {0}
         run: ./build.sh
+      - name: Attach executable to GitHub Release
+        if: github.event_name == 'workflow_dispatch'
+        shell: msys2 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: gh release upload "$RELEASE_TAG" dist/MIPEditor.exe --clobber --repo "$GITHUB_REPOSITORY"
       - uses: actions/upload-artifact@v4
         with:
           name: MIPEditor-windows-x64
