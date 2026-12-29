@@ -11,7 +11,8 @@
 //   * Levels saved/loaded as .txt.
 //   * Select a rectangle of the level, save it as a .txt "part", and reuse it
 //     later by loading + stamping it anywhere.
-//   * Dark pixel-art Amiga look, fullscreen, grid toggle, zoom, undo.
+//   * Dark pixel-art Amiga look, buffered painting, middle-drag camera,
+//     larger tile previews, fullscreen, grid toggle, zoom, and undo.
 //
 //  Build (cross compile on Linux):
 //     x86_64-w64-mingw32-windres res.rc -O coff -o res.o
@@ -58,17 +59,36 @@ static HWND g_hwndTool[6] = { 0 };
 static HWND g_hwndLayer[3] = { 0 };
 static HWND g_hwndVis[3]   = { 0 };
 static HWND g_hwndLblLayer = NULL, g_hwndLblVis = NULL;
+static HWND g_hwndBrand = NULL;
 static HFONT g_hFont = NULL;
+static HFONT g_hFontSmall = NULL;
 
-// dark Amiga palette
+// A deliberately hard-edged Amiga-inspired palette.  No gradients, smooth
+// buttons, or anti-aliased artwork: the interface is made from flat blocks,
+// 1px bevels, and bright copper/cyan/magenta accents.
+static const COLORREF COL_BG        = RGB(7, 9, 24);
+static const COLORREF COL_PANEL     = RGB(20, 23, 48);
+static const COLORREF COL_PANEL_DARK= RGB(11, 14, 34);
+static const COLORREF COL_CANVAS    = RGB(5, 7, 18);
+static const COLORREF COL_TOOL      = RGB(27, 30, 59);
+static const COLORREF COL_TOOL_ACT  = RGB(50, 42, 82);
+static const COLORREF COL_TEXT      = RGB(218, 232, 255);
+static const COLORREF COL_MUTED     = RGB(126, 143, 190);
+static const COLORREF COL_CYAN      = RGB(0, 226, 238);
+static const COLORREF COL_ORANGE    = RGB(255, 158, 48);
+static const COLORREF COL_MAGENTA   = RGB(232, 82, 174);
+static const COLORREF COL_GREEN     = RGB(80, 224, 144);
+static const COLORREF COL_GRID      = RGB(40, 48, 82);
+
 static HBRUSH g_hbrBg     = NULL;   // window background
 static HBRUSH g_hbrPanel  = NULL;   // palette / panels
+static HBRUSH g_hbrPanelDark = NULL;
 static HBRUSH g_hbrCanvas = NULL;   // canvas background
-static HBRUSH g_hbrSel    = NULL;   // selection fill
 static HPEN   g_hPenSel   = NULL;   // selection outline
-static COLORREF g_colText = RGB(225, 225, 240);
-static COLORREF g_colAccent = RGB(255, 130, 40);   // copper orange
-static COLORREF g_colAccent2 = RGB(90, 205, 255);  // cyan
+static HPEN   g_hPenGrid  = NULL;
+static HPEN   g_hPenLight = NULL;
+static HPEN   g_hPenDark  = NULL;
+static COLORREF g_colText = COL_TEXT;
 
 // level state
 static int  g_cols = 40, g_rows = 23;
@@ -94,7 +114,9 @@ static int g_scrollX = 0, g_scrollY = 0;
 static int g_paletteScroll = 0;
 
 // selection / drag state
-static bool g_selecting = false, g_drawing = false;
+static bool g_selecting = false, g_drawing = false, g_panning = false;
+static POINT g_panOrigin = { 0, 0 };
+static int  g_panScrollX = 0, g_panScrollY = 0;
 static int  g_selX = 0, g_selY = 0, g_selW = 0, g_selH = 0;
 static int  g_anchorX = 0, g_anchorY = 0;
 static int  g_hoverX = -1, g_hoverY = -1;
@@ -116,7 +138,6 @@ static ULONG_PTR g_gdiToken = 0;
 static HBITMAP LoadPNGViaGDI(const char* path);
 static void UpdateScrollInfo(HWND h);
 static void UpdatePaletteScroll(HWND h);
-static void CheckRadio();
 
 // file dialog filters
 static const char* FILTER_TXT  = "Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0";
@@ -151,6 +172,132 @@ static void SetPath(char* dest, const char* src) {
 }
 static int cellSize() { return TILE * g_scale; }
 
+// ----------------------------------------------------------------------------
+//  Pixel-art drawing helpers
+// ----------------------------------------------------------------------------
+static RECT MakeRect(int left, int top, int right, int bottom) {
+    RECT r = { left, top, right, bottom };
+    return r;
+}
+
+static void PixelFill(HDC hdc, RECT r, COLORREF color) {
+    HBRUSH b = CreateSolidBrush(color);
+    if (b) {
+        FillRect(hdc, &r, b);
+        DeleteObject(b);
+    }
+}
+
+static void PixelBox(HDC hdc, RECT r, COLORREF fill, bool pressed = false) {
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    PixelFill(hdc, r, fill);
+    HPEN dark = g_hPenDark ? g_hPenDark : (HPEN)GetStockObject(BLACK_PEN);
+    HPEN light = g_hPenLight ? g_hPenLight : (HPEN)GetStockObject(WHITE_PEN);
+    HPEN old = (HPEN)SelectObject(hdc, pressed ? light : dark);
+    MoveToEx(hdc, r.left, r.bottom - 1, NULL);
+    LineTo(hdc, r.right - 1, r.bottom - 1);
+    LineTo(hdc, r.right - 1, r.top);
+    SelectObject(hdc, pressed ? dark : light);
+    MoveToEx(hdc, r.left, r.bottom - 1, NULL);
+    LineTo(hdc, r.left, r.top);
+    LineTo(hdc, r.right - 1, r.top);
+    SelectObject(hdc, old);
+}
+
+static void PixelText(HDC hdc, const char* text, RECT r, COLORREF color,
+                      UINT format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                      HFONT font = NULL) {
+    HFONT oldFont = font ? (HFONT)SelectObject(hdc, font) : NULL;
+    int oldMode = SetBkMode(hdc, TRANSPARENT);
+    COLORREF oldColor = SetTextColor(hdc, color);
+    DrawTextA(hdc, text ? text : "", -1, &r, format);
+    SetTextColor(hdc, oldColor);
+    SetBkMode(hdc, oldMode);
+    if (oldFont) SelectObject(hdc, oldFont);
+}
+
+static void DrawTile(HDC destination, HDC source, HBITMAP tile,
+                     int x, int y, int width, int height) {
+    if (!tile) return;
+    HBITMAP old = (HBITMAP)SelectObject(source, tile);
+    StretchBlt(destination, x, y, width, height, source, 0, 0, TILE, TILE, SRCCOPY);
+    SelectObject(source, old);
+}
+
+static void PixelOutline(HDC hdc, RECT r, HPEN pen) {
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    HPEN oldPen = (HPEN)SelectObject(hdc, pen);
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    Rectangle(hdc, r.left, r.top, r.right, r.bottom);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+}
+
+static void PixelDashedRect(HDC hdc, RECT r) {
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    HPEN old = (HPEN)SelectObject(hdc, g_hPenSel);
+    for (int x = r.left; x < r.right; x += 8) {
+        int x2 = min(x + 4, (int)r.right);
+        MoveToEx(hdc, x, r.top, NULL); LineTo(hdc, x2, r.top);
+        MoveToEx(hdc, x, r.bottom - 1, NULL); LineTo(hdc, x2, r.bottom - 1);
+    }
+    for (int y = r.top; y < r.bottom; y += 8) {
+        int y2 = min(y + 4, (int)r.bottom);
+        MoveToEx(hdc, r.left, y, NULL); LineTo(hdc, r.left, y2);
+        MoveToEx(hdc, r.right - 1, y, NULL); LineTo(hdc, r.right - 1, y2);
+    }
+    SelectObject(hdc, old);
+}
+
+static void PixelSelection(HDC hdc, RECT r) {
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    PixelDashedRect(hdc, r);
+    HPEN old = (HPEN)SelectObject(hdc, g_hPenLight);
+    int c = min(10, (int)(min(r.right - r.left, r.bottom - r.top) / 2));
+    if (c < 2) c = 2;
+    // Chunky corner brackets make the selection readable at every zoom.
+    MoveToEx(hdc, r.left, r.top + c, NULL); LineTo(hdc, r.left, r.top); LineTo(hdc, r.left + c, r.top);
+    MoveToEx(hdc, r.right - c, r.top, NULL); LineTo(hdc, r.right - 1, r.top); LineTo(hdc, r.right - 1, r.top + c);
+    MoveToEx(hdc, r.left, r.bottom - c, NULL); LineTo(hdc, r.left, r.bottom - 1); LineTo(hdc, r.left + c, r.bottom - 1);
+    MoveToEx(hdc, r.right - c, r.bottom - 1, NULL); LineTo(hdc, r.right - 1, r.bottom - 1); LineTo(hdc, r.right - 1, r.bottom - c);
+    SelectObject(hdc, old);
+}
+
+static void PixelCanvasFrame(HDC hdc, int width, int height) {
+    if (width < 4 || height < 4) return;
+    PixelFill(hdc, MakeRect(0, 0, width, 2), COL_PANEL);
+    PixelFill(hdc, MakeRect(0, 0, 2, height), COL_PANEL);
+    PixelFill(hdc, MakeRect(0, height - 2, width, height), COL_PANEL_DARK);
+    PixelFill(hdc, MakeRect(width - 2, 0, width, height), COL_PANEL_DARK);
+    PixelOutline(hdc, MakeRect(0, 0, width, height), g_hPenDark);
+    PixelFill(hdc, MakeRect(2, 2, 6, 6), COL_CYAN);
+    PixelFill(hdc, MakeRect(width - 6, 2, width - 2, 6), COL_ORANGE);
+}
+
+static void SelectionLabel(HDC hdc, RECT r, const char* text) {
+    int width = 74, height = 18;
+    RECT label = { r.left + 3, r.top + 3, r.left + 3 + width, r.top + 3 + height };
+    PixelFill(hdc, label, COL_PANEL_DARK);
+    PixelOutline(hdc, label, g_hPenDark);
+    PixelText(hdc, text, label, COL_ORANGE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFontSmall);
+}
+
+static void Repaint(HWND h) {
+    if (h) InvalidateRect(h, NULL, FALSE);
+}
+
+static void RefreshControlVisuals() {
+    for (int i = 0; i < 6; ++i) Repaint(g_hwndTool[i]);
+    for (int i = 0; i < 3; ++i) {
+        Repaint(g_hwndLayer[i]);
+        Repaint(g_hwndVis[i]);
+    }
+    Repaint(g_hwndLblLayer);
+    Repaint(g_hwndLblVis);
+    Repaint(g_hwndBrand);
+    Repaint(g_hwndStatus);
+}
+
 static void UpdateTitle() {
     char t[600];
     const char* name = g_levelPath[0] ? g_levelPath : "Untitled";
@@ -169,6 +316,21 @@ static void UpdateStatus() {
         g_hoverX, g_hoverY, g_tilesetPath[0] ? g_tilesetPath : "(none)",
         g_hasPart ? " | Part ready (click to stamp)" : "");
     SetWindowTextA(g_hwndStatus, s);
+    Repaint(g_hwndStatus);
+}
+
+static void SelectTool(Tool tool) {
+    g_tool = tool;
+    RefreshControlVisuals();
+    Repaint(g_hwndCanvas);
+    UpdateStatus();
+}
+
+static void SelectLayer(int layer) {
+    g_activeLayer = max((int)L_BG, min((int)L_FG, layer));
+    RefreshControlVisuals();
+    Repaint(g_hwndCanvas);
+    UpdateStatus();
 }
 
 static void SetLayerVal(int L, int x, int y, int v) {
@@ -201,7 +363,7 @@ static void Undo() {
     g_undo.pop_back();
     for (int i = 0; i < 3; i++) g_layer[i] = s.L[i];
     g_dirty = true;
-    InvalidateRect(g_hwndCanvas, NULL, TRUE);
+    InvalidateRect(g_hwndCanvas, NULL, FALSE);
     UpdateTitle(); UpdateStatus();
 }
 
@@ -317,8 +479,8 @@ static void LoadTileset(const char* path) {
     g_curTile = 0;
     g_paletteScroll = 0;
     UpdatePaletteScroll(g_hwndPalette);
-    InvalidateRect(g_hwndPalette, NULL, TRUE);
-    InvalidateRect(g_hwndCanvas, NULL, TRUE);
+    InvalidateRect(g_hwndPalette, NULL, FALSE);
+    InvalidateRect(g_hwndCanvas, NULL, FALSE);
     UpdateStatus(); UpdateTitle();
 }
 
@@ -428,8 +590,8 @@ static bool LoadLevel(const char* path) {
     g_dirty = false;
     SetPath(g_levelPath, path);
     UpdateTitle();
-    InvalidateRect(g_hwndCanvas, NULL, TRUE);
-    InvalidateRect(g_hwndPalette, NULL, TRUE);
+    InvalidateRect(g_hwndCanvas, NULL, FALSE);
+    InvalidateRect(g_hwndPalette, NULL, FALSE);
     UpdateScrollInfo(g_hwndCanvas);
     UpdateStatus();
     return true;
@@ -487,8 +649,7 @@ static bool LoadPart(const char* path) {
     g_part.h = h;
     for (int i = 0; i < 3; ++i) g_part.L[i] = data[i];
     g_hasPart = true;
-    g_tool = TOOL_PART;
-    UpdateStatus();
+    SelectTool(TOOL_PART);
     return true;
 }
 
@@ -505,8 +666,8 @@ static void CopyPart() {
             for (int x = 0; x < g_selW; x++)
                 g_part.L[l][(size_t)y * g_selW + x] = GetLayerVal(l, g_selX + x, g_selY + y);
     }
-    g_hasPart = true; g_tool = TOOL_PART;
-    UpdateStatus();
+    g_hasPart = true;
+    SelectTool(TOOL_PART);
 }
 
 static void StampPart(int cx, int cy) {
@@ -516,7 +677,7 @@ static void StampPart(int cx, int cy) {
         for (int y = 0; y < g_part.h; y++)
             for (int x = 0; x < g_part.w; x++)
                 SetLayerVal(l, cx + x, cy + y, g_part.L[l][(size_t)y * g_part.w + x]);
-    InvalidateRect(g_hwndCanvas, NULL, TRUE);
+    InvalidateRect(g_hwndCanvas, NULL, FALSE);
     UpdateTitle(); UpdateStatus();
 }
 
@@ -680,75 +841,94 @@ static void UpdateScrollInfo(HWND h) {
 }
 
 static void Layout() {
-    RECT r; GetClientRect(g_hwndMain, &r);
+    RECT r;
+    GetClientRect(g_hwndMain, &r);
     int W = r.right, H = r.bottom;
-    int tbH = 34, stH = 22;
-    int palW = 184, layW = 156;
-    int top = tbH;
+    const int tbH = 48, stH = 26;
+    const int palW = 224, layW = 176;
+    const int top = tbH;
 
-    // toolbar row
-    int bw = 84, bgap = 4, bx = 4, by = 3, bh = 28;
-    const char* tlab[6] = { "Pencil", "Eraser", "Fill", "Pick", "Select", "Paste" };
-    for (int i = 0; i < 6; i++) {
+    // Hard-edged owner-drawn toolbar.  Keeping these as push buttons also
+    // lets us draw radio buttons and checkboxes ourselves without Windows
+    // replacing the pixel-art appearance with themed controls.
+    const int bw = 88, bgap = 6, bx = 8, by = 8, bh = 32;
+    const char* tlab[6] = { "PENCIL", "ERASER", "FILL", "PICK", "SELECT", "PASTE" };
+    for (int i = 0; i < 6; ++i) {
+        int x = bx + i * (bw + bgap);
         if (!g_hwndTool[i]) {
             g_hwndTool[i] = CreateWindowA("BUTTON", tlab[i],
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_FLAT,
-                bx + i * (bw + bgap), by, bw, bh, g_hwndMain,
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_OWNERDRAW | BS_FLAT,
+                x, by, bw, bh, g_hwndMain,
                 (HMENU)(INT_PTR)(IDC_TOOL_BASE + 1 + i), g_hinst, NULL);
             SetWindowTheme(g_hwndTool[i], L"", L"");
             SendMessageA(g_hwndTool[i], WM_SETFONT, (WPARAM)g_hFont, TRUE);
         } else {
-            MoveWindow(g_hwndTool[i], bx + i * (bw + bgap), by, bw, bh, TRUE);
+            MoveWindow(g_hwndTool[i], x, by, bw, bh, FALSE);
         }
     }
 
-    // palette (left)
-    if (g_hwndPalette) {
-        MoveWindow(g_hwndPalette, 0, top, palW, H - stH - top, TRUE);
-        UpdatePaletteScroll(g_hwndPalette);
+    if (!g_hwndBrand) {
+        g_hwndBrand = CreateWindowA("STATIC", "MIP//LEVEL EDITOR",
+            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+            max(bx + 6 * (bw + bgap) + 12, W - 184), by, 176, bh,
+            g_hwndMain, (HMENU)(INT_PTR)IDC_BRAND, g_hinst, NULL);
+        SendMessageA(g_hwndBrand, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+    } else {
+        int brandX = max(bx + 6 * (bw + bgap) + 12, W - 184);
+        MoveWindow(g_hwndBrand, brandX, by, max(1, W - brandX - 8), bh, FALSE);
     }
 
-    // canvas (middle)
-    if (g_hwndCanvas) MoveWindow(g_hwndCanvas, palW, top, W - palW - layW, H - stH - top, TRUE);
+    // Tileset palette: 48px previews are three times the source tile size,
+    // with nearest-neighbour scaling so the pixels stay crisp.
+    if (g_hwndPalette) {
+        MoveWindow(g_hwndPalette, 0, top, palW, max(80, H - stH - top), FALSE);
+        UpdatePaletteScroll(g_hwndPalette);
+    }
+    if (g_hwndCanvas) {
+        MoveWindow(g_hwndCanvas, palW, top, max(80, W - palW - layW), max(80, H - stH - top), FALSE);
+    }
 
-    // layer panel (right)
+    // Right-hand layer panel.
     int rx = W - layW + 8;
+    int rw = layW - 16;
     if (!g_hwndLblLayer) {
-        g_hwndLblLayer = CreateWindowA("STATIC", "ACTIVE LAYER", WS_CHILD | WS_VISIBLE | SS_LEFT,
-            rx, top + 4, layW - 12, 16, g_hwndMain, NULL, g_hinst, NULL);
+        g_hwndLblLayer = CreateWindowA("STATIC", "ACTIVE LAYER",
+            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+            rx, top + 6, rw, 20, g_hwndMain,
+            (HMENU)(INT_PTR)IDC_LABEL_LAYER, g_hinst, NULL);
         SendMessageA(g_hwndLblLayer, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-        const char* ln[3] = { "Background", "Main", "Foreground" };
-        for (int i = 0; i < 3; i++) {
+        const char* ln[3] = { "BACKGROUND", "MAIN", "FOREGROUND" };
+        for (int i = 0; i < 3; ++i) {
             g_hwndLayer[i] = CreateWindowA("BUTTON", ln[i],
-                WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0),
-                rx, top + 22 + i * 20, layW - 12, 18, g_hwndMain,
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_OWNERDRAW | BS_FLAT,
+                rx, top + 32 + i * 28, rw, 24, g_hwndMain,
                 (HMENU)(INT_PTR)(IDC_LAYER_BASE + 1 + i), g_hinst, NULL);
             SetWindowTheme(g_hwndLayer[i], L"", L"");
             SendMessageA(g_hwndLayer[i], WM_SETFONT, (WPARAM)g_hFont, TRUE);
-            if (i == g_activeLayer) SendMessageA(g_hwndLayer[i], BM_SETCHECK, BST_CHECKED, 0);
         }
-        g_hwndLblVis = CreateWindowA("STATIC", "VISIBLE", WS_CHILD | WS_VISIBLE | SS_LEFT,
-            rx, top + 100, layW - 12, 16, g_hwndMain, NULL, g_hinst, NULL);
+        g_hwndLblVis = CreateWindowA("STATIC", "LAYER VISIBILITY",
+            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+            rx, top + 128, rw, 20, g_hwndMain,
+            (HMENU)(INT_PTR)IDC_LABEL_VIS, g_hinst, NULL);
         SendMessageA(g_hwndLblVis, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-        const char* vn[3] = { "Bg", "Main", "Fg" };
-        for (int i = 0; i < 3; i++) {
+        const char* vn[3] = { "BACKGROUND", "MAIN", "FOREGROUND" };
+        for (int i = 0; i < 3; ++i) {
             g_hwndVis[i] = CreateWindowA("BUTTON", vn[i],
-                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | (i == 0 ? WS_GROUP : 0),
-                rx, top + 118 + i * 20, layW - 12, 18, g_hwndMain,
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_OWNERDRAW | BS_FLAT,
+                rx, top + 154 + i * 28, rw, 24, g_hwndMain,
                 (HMENU)(INT_PTR)(IDC_VIS_BASE + 1 + i), g_hinst, NULL);
             SetWindowTheme(g_hwndVis[i], L"", L"");
             SendMessageA(g_hwndVis[i], WM_SETFONT, (WPARAM)g_hFont, TRUE);
-            SendMessageA(g_hwndVis[i], BM_SETCHECK, g_vis[i] ? BST_CHECKED : BST_UNCHECKED, 0);
         }
     } else {
-        MoveWindow(g_hwndLblLayer, rx, top + 4, layW - 12, 16, TRUE);
-        for (int i = 0; i < 3; i++) MoveWindow(g_hwndLayer[i], rx, top + 22 + i * 20, layW - 12, 18, TRUE);
-        MoveWindow(g_hwndLblVis, rx, top + 100, layW - 12, 16, TRUE);
-        for (int i = 0; i < 3; i++) MoveWindow(g_hwndVis[i], rx, top + 118 + i * 20, layW - 12, 18, TRUE);
+        MoveWindow(g_hwndLblLayer, rx, top + 6, rw, 20, FALSE);
+        for (int i = 0; i < 3; ++i) MoveWindow(g_hwndLayer[i], rx, top + 32 + i * 28, rw, 24, FALSE);
+        MoveWindow(g_hwndLblVis, rx, top + 128, rw, 20, FALSE);
+        for (int i = 0; i < 3; ++i) MoveWindow(g_hwndVis[i], rx, top + 154 + i * 28, rw, 24, FALSE);
     }
 
-    // status (bottom)
-    if (g_hwndStatus) MoveWindow(g_hwndStatus, 0, H - stH, W, stH, TRUE);
+    if (g_hwndStatus) MoveWindow(g_hwndStatus, 0, H - stH, W, stH, FALSE);
+    RefreshControlVisuals();
 }
 
 static void ToggleFullscreen() {
@@ -771,153 +951,264 @@ static void ToggleFullscreen() {
     }
     Layout();
     UpdateScrollInfo(g_hwndCanvas);
-    InvalidateRect(g_hwndCanvas, NULL, TRUE);
+    InvalidateRect(g_hwndCanvas, NULL, FALSE);
 }
 
 // ----------------------------------------------------------------------------
 //  Canvas window procedure
 // ----------------------------------------------------------------------------
-static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-    case WM_ERASEBKGND:
-        return 1;
+static void DrawCanvasContents(HDC out, HDC tileDC, int width, int height) {
+    RECT rc = { 0, 0, width, height };
+    PixelFill(out, rc, COL_CANVAS);
 
-    case WM_PAINT: {
-        PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc; GetClientRect(hwnd, &rc);
-        FillRect(hdc, &rc, g_hbrCanvas);
-
-        if (g_tiles.empty() || !g_tiles[0]) {
-            SetTextColor(hdc, g_colAccent2);
-            SetBkMode(hdc, TRANSPARENT);
-            DrawTextA(hdc, "Load a tileset:  File > Load Tileset", -1, &rc,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            EndPaint(hwnd, &ps);
-            return 0;
+    if (!ValidTile(0)) {
+        int cx = width / 2, cy = height / 2;
+        RECT icon = { cx - 34, cy - 82, cx + 34, cy - 14 };
+        PixelBox(out, icon, COL_PANEL, false);
+        for (int yy = 0; yy < 3; ++yy) {
+            for (int xx = 0; xx < 3; ++xx) {
+                RECT block = { icon.left + 8 + xx * 18, icon.top + 8 + yy * 18,
+                               icon.left + 22 + xx * 18, icon.top + 22 + yy * 18 };
+                PixelFill(out, block, (xx + yy) % 2 ? COL_CYAN : COL_MAGENTA);
+            }
         }
+        RECT text = { 20, cy - 2, width - 20, cy + 24 };
+        PixelText(out, "NO TILESET // LOAD BMP OR PNG", text, COL_CYAN,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFont);
+        RECT hint = { 20, cy + 28, width - 20, cy + 52 };
+        PixelText(out, "FILE > LOAD TILESET     MIDDLE-DRAG = CAMERA", hint, COL_MUTED,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFontSmall);
+        PixelCanvasFrame(out, width, height);
+        return;
+    }
 
-        int cell = cellSize();
-        HDC mem = CreateCompatibleDC(hdc);
-        int firstCol = max(0, g_scrollX / cell);
-        int firstRow = max(0, g_scrollY / cell);
-        int lastCol = min(g_cols - 1, (int)((g_scrollX + rc.right) / cell));
-        int lastRow = min(g_rows - 1, (int)((g_scrollY + rc.bottom) / cell));
+    const int cell = cellSize();
+    SetStretchBltMode(out, COLORONCOLOR);
+    int firstCol = max(0, g_scrollX / cell);
+    int firstRow = max(0, g_scrollY / cell);
+    int lastCol = min(g_cols - 1, (int)((g_scrollX + width) / cell));
+    int lastRow = min(g_rows - 1, (int)((g_scrollY + height) / cell));
+    HPEN oldGrid = (HPEN)SelectObject(out, g_hPenGrid);
 
-        for (int y = firstRow; y <= lastRow; y++) {
-            for (int x = firstCol; x <= lastCol; x++) {
-                int sx = x * cell - g_scrollX;
-                int sy = y * cell - g_scrollY;
-                int i = y * g_cols + x;
-                HBITMAP o = (HBITMAP)SelectObject(mem, g_tiles[0]);   // background tile (always)
-                SetStretchBltMode(hdc, COLORONCOLOR);
-                StretchBlt(hdc, sx, sy, cell, cell, mem, 0, 0, TILE, TILE, SRCCOPY);
-                if (g_vis[L_BG]   && ValidTile(g_layer[L_BG][i]))   { SelectObject(mem, g_tiles[g_layer[L_BG][i]]);   StretchBlt(hdc, sx, sy, cell, cell, mem, 0, 0, TILE, TILE, SRCCOPY); }
-                if (g_vis[L_MAIN] && ValidTile(g_layer[L_MAIN][i])) { SelectObject(mem, g_tiles[g_layer[L_MAIN][i]]); StretchBlt(hdc, sx, sy, cell, cell, mem, 0, 0, TILE, TILE, SRCCOPY); }
-                if (g_vis[L_FG]   && ValidTile(g_layer[L_FG][i]))   { SelectObject(mem, g_tiles[g_layer[L_FG][i]]);   StretchBlt(hdc, sx, sy, cell, cell, mem, 0, 0, TILE, TILE, SRCCOPY); }
-                SelectObject(mem, o);
+    for (int y = firstRow; y <= lastRow; ++y) {
+        for (int x = firstCol; x <= lastCol; ++x) {
+            int sx = x * cell - g_scrollX;
+            int sy = y * cell - g_scrollY;
+            int i = y * g_cols + x;
+            // Tile zero is the mandatory base fill on every cell.
+            DrawTile(out, tileDC, g_tiles[0], sx, sy, cell, cell);
+            if (g_vis[L_BG]   && ValidTile(g_layer[L_BG][i]))   DrawTile(out, tileDC, g_tiles[g_layer[L_BG][i]],   sx, sy, cell, cell);
+            if (g_vis[L_MAIN] && ValidTile(g_layer[L_MAIN][i])) DrawTile(out, tileDC, g_tiles[g_layer[L_MAIN][i]], sx, sy, cell, cell);
+            if (g_vis[L_FG]   && ValidTile(g_layer[L_FG][i]))   DrawTile(out, tileDC, g_tiles[g_layer[L_FG][i]],   sx, sy, cell, cell);
+            if (g_showGrid) {
+                MoveToEx(out, sx, sy, NULL); LineTo(out, sx + cell, sy);
+                MoveToEx(out, sx, sy, NULL); LineTo(out, sx, sy + cell);
+            }
+        }
+    }
+    SelectObject(out, oldGrid);
 
-                if (g_showGrid) {
-                    HPEN gp = CreatePen(PS_SOLID, 1, RGB(70, 64, 92));
-                    HPEN op = (HPEN)SelectObject(hdc, gp);
-                    MoveToEx(hdc, sx, sy, NULL); LineTo(hdc, sx + cell, sy);
-                    MoveToEx(hdc, sx, sy, NULL); LineTo(hdc, sx, sy + cell);
-                    SelectObject(hdc, op); DeleteObject(gp);
+    // A crisp border around the level, clipped by the canvas DC.
+    RECT bounds = { -g_scrollX, -g_scrollY,
+                    g_cols * cell - g_scrollX, g_rows * cell - g_scrollY };
+    PixelOutline(out, bounds, g_hPenDark);
+
+    if (g_selW > 0 && g_selH > 0) {
+        RECT sr = { g_selX * cell - g_scrollX, g_selY * cell - g_scrollY,
+                    (g_selX + g_selW) * cell - g_scrollX,
+                    (g_selY + g_selH) * cell - g_scrollY };
+        PixelSelection(out, sr);
+        char label[64];
+        snprintf(label, sizeof(label), "SELECT %d x %d", g_selW, g_selH);
+        SelectionLabel(out, sr, label);
+    }
+
+    // Show the actual reusable part under the cursor, not just an empty box.
+    if (g_tool == TOOL_PART && g_hasPart && g_hoverX >= 0 && g_hoverY >= 0) {
+        for (int py = 0; py < g_part.h; ++py) {
+            for (int px = 0; px < g_part.w; ++px) {
+                int dx = (g_hoverX + px) * cell - g_scrollX;
+                int dy = (g_hoverY + py) * cell - g_scrollY;
+                DrawTile(out, tileDC, g_tiles[0], dx, dy, cell, cell);
+                for (int l = 0; l < 3; ++l) {
+                    if (!g_vis[l]) continue;
+                    int v = g_part.L[l][(size_t)py * g_part.w + px];
+                    if (ValidTile(v)) DrawTile(out, tileDC, g_tiles[v], dx, dy, cell, cell);
                 }
             }
         }
-        DeleteDC(mem);
+        RECT pr = { g_hoverX * cell - g_scrollX, g_hoverY * cell - g_scrollY,
+                    (g_hoverX + g_part.w) * cell - g_scrollX,
+                    (g_hoverY + g_part.h) * cell - g_scrollY };
+        PixelSelection(out, pr);
+        char label[64];
+        snprintf(label, sizeof(label), "PART %d x %d", g_part.w, g_part.h);
+        SelectionLabel(out, pr, label);
+    }
+    PixelCanvasFrame(out, width, height);
+}
 
-        // selection rectangle
-        if (g_selW > 0 && g_selH > 0) {
-            int sx = g_selX * cell - g_scrollX;
-            int sy = g_selY * cell - g_scrollY;
-            HPEN op = (HPEN)SelectObject(hdc, g_hPenSel);
-            SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(hdc, sx, sy, sx + g_selW * cell, sy + g_selH * cell);
-            SelectObject(hdc, op);
-        }
+static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        // The off-screen bitmap is the only thing painted to the client area.
+        return 1;
 
-        // part preview while stamping
-        if (g_tool == TOOL_PART && g_hasPart && g_hoverX >= 0) {
-            int sx = g_hoverX * cell - g_scrollX;
-            int sy = g_hoverY * cell - g_scrollY;
-            HPEN op = (HPEN)SelectObject(hdc, g_hPenSel);
-            SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(hdc, sx, sy, sx + g_part.w * cell, sy + g_part.h * cell);
-            SelectObject(hdc, op);
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC target = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int width = max(1, (int)rc.right), height = max(1, (int)rc.bottom);
+        HDC out = CreateCompatibleDC(target);
+        HBITMAP buffer = CreateCompatibleBitmap(target, width, height);
+        if (out && buffer) {
+            HBITMAP oldBuffer = (HBITMAP)SelectObject(out, buffer);
+            HDC tileDC = CreateCompatibleDC(target);
+            DrawCanvasContents(out, tileDC, width, height);
+            BitBlt(target, 0, 0, width, height, out, 0, 0, SRCCOPY);
+            DeleteDC(tileDC);
+            SelectObject(out, oldBuffer);
+            DeleteObject(buffer);
+        } else {
+            PixelFill(target, rc, COL_CANVAS);
+            if (buffer) DeleteObject(buffer);
         }
+        if (out) DeleteDC(out);
         EndPaint(hwnd, &ps);
         return 0;
     }
 
+    case WM_MBUTTONDOWN: {
+        if (g_drawing || g_selecting) return 0;
+        g_panning = true;
+        g_panOrigin.x = GET_X_LPARAM(lParam);
+        g_panOrigin.y = GET_Y_LPARAM(lParam);
+        g_panScrollX = g_scrollX;
+        g_panScrollY = g_scrollY;
+        SetCapture(hwnd);
+        SetCursor(LoadCursorA(NULL, IDC_SIZEALL));
+        return 0;
+    }
+
+    case WM_MBUTTONUP: {
+        if (g_panning) {
+            g_panning = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            SetCursor(LoadCursorA(NULL, IDC_CROSS));
+        }
+        return 0;
+    }
+
     case WM_LBUTTONDOWN: {
-        if (g_tiles.empty() || !g_tiles[0]) break;
+        SetFocus(hwnd);
+        if (!ValidTile(0) || g_panning) return 0;
         int cell = cellSize();
         int cx = (GET_X_LPARAM(lParam) + g_scrollX) / cell;
         int cy = (GET_Y_LPARAM(lParam) + g_scrollY) / cell;
-        if (cx < 0 || cy < 0 || cx >= g_cols || cy >= g_rows) break;
+        if (cx < 0 || cy < 0 || cx >= g_cols || cy >= g_rows) return 0;
 
         if (g_tool == TOOL_PART) {
             StampPart(cx, cy);
-            break;
+            return 0;
         }
         if (g_tool == TOOL_PICK) {
             int v = GetLayerVal(g_activeLayer, cx, cy);
-            if (ValidTile(v)) { g_curTile = v; InvalidateRect(g_hwndPalette, NULL, TRUE); }
+            if (ValidTile(v)) {
+                g_curTile = v;
+                Repaint(g_hwndPalette);
+            }
             UpdateStatus();
-            break;
+            return 0;
         }
         if (g_tool == TOOL_FILL) {
             PushUndo();
             FloodFill(g_activeLayer, cx, cy, g_curTile);
-            InvalidateRect(hwnd, NULL, TRUE); UpdateTitle();
-            break;
+            Repaint(hwnd);
+            UpdateTitle();
+            return 0;
         }
         if (g_tool == TOOL_SELECT) {
             g_selecting = true;
-            g_anchorX = cx; g_anchorY = cy;
-            g_selX = cx; g_selY = cy; g_selW = 1; g_selH = 1;
+            g_anchorX = cx;
+            g_anchorY = cy;
+            g_selX = cx;
+            g_selY = cy;
+            g_selW = g_selH = 1;
             SetCapture(hwnd);
-            InvalidateRect(hwnd, NULL, TRUE);
-            break;
+            Repaint(hwnd);
+            return 0;
         }
-        // pencil / eraser
         PushUndo();
         g_drawing = true;
         SetCapture(hwnd);
         SetLayerVal(g_activeLayer, cx, cy, (g_tool == TOOL_ERASER) ? -1 : g_curTile);
-        InvalidateRect(hwnd, NULL, TRUE); UpdateTitle();
-        break;
+        Repaint(hwnd);
+        UpdateTitle();
+        return 0;
     }
 
     case WM_MOUSEMOVE: {
+        int mx = GET_X_LPARAM(lParam), my = GET_Y_LPARAM(lParam);
+        if (g_panning) {
+            SetCursor(LoadCursorA(NULL, IDC_SIZEALL));
+            int oldX = g_scrollX, oldY = g_scrollY;
+            g_scrollX = g_panScrollX - (mx - g_panOrigin.x);
+            g_scrollY = g_panScrollY - (my - g_panOrigin.y);
+            UpdateScrollInfo(hwnd);
+            if (oldX != g_scrollX || oldY != g_scrollY) Repaint(hwnd);
+            UpdateStatus();
+            return 0;
+        }
+
         int cell = cellSize();
-        int cx = (GET_X_LPARAM(lParam) + g_scrollX) / cell;
-        int cy = (GET_Y_LPARAM(lParam) + g_scrollY) / cell;
+        int cx = (mx + g_scrollX) / cell;
+        int cy = (my + g_scrollY) / cell;
         bool changed = (cx != g_hoverX || cy != g_hoverY);
-        g_hoverX = cx; g_hoverY = cy;
+        g_hoverX = cx;
+        g_hoverY = cy;
         int editX = max(0, min(cx, g_cols - 1));
         int editY = max(0, min(cy, g_rows - 1));
         if (g_drawing && (g_tool == TOOL_PENCIL || g_tool == TOOL_ERASER)) {
             SetLayerVal(g_activeLayer, editX, editY, (g_tool == TOOL_ERASER) ? -1 : g_curTile);
-            InvalidateRect(hwnd, NULL, TRUE); UpdateTitle();
+            Repaint(hwnd);
+            UpdateTitle();
         } else if (g_selecting) {
             int x0 = min(g_anchorX, editX), y0 = min(g_anchorY, editY);
             int x1 = max(g_anchorX, editX), y1 = max(g_anchorY, editY);
-            g_selX = x0; g_selY = y0; g_selW = x1 - x0 + 1; g_selH = y1 - y0 + 1;
-            InvalidateRect(hwnd, NULL, TRUE);
-        } else if (g_tool == TOOL_PART && g_hasPart) {
-            if (changed) InvalidateRect(hwnd, NULL, TRUE);
+            g_selX = x0;
+            g_selY = y0;
+            g_selW = x1 - x0 + 1;
+            g_selH = y1 - y0 + 1;
+            Repaint(hwnd);
+        } else if (g_tool == TOOL_PART && g_hasPart && changed) {
+            Repaint(hwnd);
         }
         if (changed) UpdateStatus();
-        break;
+        return 0;
     }
 
     case WM_LBUTTONUP: {
-        if (g_drawing) { g_drawing = false; ReleaseCapture(); }
-        if (g_selecting) { g_selecting = false; ReleaseCapture(); }
-        break;
+        if (g_drawing || g_selecting) {
+            g_drawing = g_selecting = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+        }
+        return 0;
     }
+
+    case WM_CAPTURECHANGED:
+        if ((HWND)wParam != hwnd) {
+            g_drawing = g_selecting = g_panning = false;
+            SetCursor(LoadCursorA(NULL, IDC_CROSS));
+        }
+        return 0;
+
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT) {
+            SetCursor(LoadCursorA(NULL, g_panning ? IDC_SIZEALL : IDC_CROSS));
+            return TRUE;
+        }
+        break;
 
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -928,35 +1219,36 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             g_scrollY -= delta * cellSize() / WHEEL_DELTA;
         }
         UpdateScrollInfo(hwnd);
-        InvalidateRect(hwnd, NULL, TRUE);
+        Repaint(hwnd);
         UpdateStatus();
-        break;
+        return 0;
     }
 
     case WM_HSCROLL:
     case WM_VSCROLL: {
         int bar = (msg == WM_HSCROLL) ? SB_HORZ : SB_VERT;
         int* pv = (bar == SB_HORZ) ? &g_scrollX : &g_scrollY;
-        SCROLLINFO si; si.cbSize = sizeof(si); si.fMask = SIF_ALL;
+        SCROLLINFO si;
+        memset(&si, 0, sizeof(si));
+        si.cbSize = sizeof(si);
+        si.fMask = SIF_ALL;
         GetScrollInfo(hwnd, bar, &si);
-        int maxp = si.nMax - (int)si.nPage + 1; if (maxp < 0) maxp = 0;
+        int maxp = max(0, si.nMax - (int)si.nPage + 1);
         int pos = si.nPos;
         int code = LOWORD(wParam);
-        if (code == SB_LINEUP)   pos -= cellSize();
-        else if (code == SB_LINEDOWN)  pos += cellSize();
-        else if (code == SB_PAGEUP)    pos -= (int)si.nPage;
-        else if (code == SB_PAGEDOWN)  pos += (int)si.nPage;
+        if (code == SB_LINEUP) pos -= cellSize();
+        else if (code == SB_LINEDOWN) pos += cellSize();
+        else if (code == SB_PAGEUP) pos -= (int)si.nPage;
+        else if (code == SB_PAGEDOWN) pos += (int)si.nPage;
         else if (code == SB_THUMBTRACK || code == SB_THUMBPOSITION) pos = si.nTrackPos;
-        if (pos < 0) pos = 0; if (pos > maxp) pos = maxp;
+        pos = max(0, min(pos, maxp));
         *pv = pos;
-        si.fMask = SIF_POS; si.nPos = pos;
+        si.fMask = SIF_POS;
+        si.nPos = pos;
         SetScrollInfo(hwnd, bar, &si, TRUE);
-        InvalidateRect(hwnd, NULL, TRUE);
-        break;
+        Repaint(hwnd);
+        return 0;
     }
-
-    case WM_DESTROY:
-        return DefWindowProcA(hwnd, msg, wParam, lParam);
     }
     return DefWindowProcA(hwnd, msg, wParam, lParam);
 }
@@ -964,12 +1256,18 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 // ----------------------------------------------------------------------------
 //  Palette scrolling and window procedure
 // ----------------------------------------------------------------------------
+static const int PALETTE_TILE = 48;   // 3x the 16px source tile: crisp, larger selection previews
+static const int PALETTE_GAP = 8;
+static const int PALETTE_PAD = 8;
+static const int PALETTE_TOP = 38;
+
 static void PaletteMetrics(HWND hwnd, int& cols, int& visibleRows) {
     RECT rc;
     GetClientRect(hwnd, &rc);
-    const int pz = 24, gap = 6;
-    cols = max(1, (int)((rc.right - 16) / (pz + gap)));
-    visibleRows = max(1, (int)((rc.bottom - 26) / (pz + gap)));
+    int usableWidth = max(1, (int)rc.right - PALETTE_PAD * 2);
+    int usableHeight = max(1, (int)rc.bottom - PALETTE_TOP - PALETTE_PAD);
+    cols = max(1, usableWidth / (PALETTE_TILE + PALETTE_GAP));
+    visibleRows = max(1, usableHeight / (PALETTE_TILE + PALETTE_GAP));
 }
 
 static void UpdatePaletteScroll(HWND h) {
@@ -990,78 +1288,107 @@ static void UpdatePaletteScroll(HWND h) {
     SetScrollInfo(h, SB_VERT, &si, TRUE);
 }
 
-static LRESULT CALLBACK PaletteProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_PAINT: {
-        PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
-        RECT rc; GetClientRect(hwnd, &rc);
-        FillRect(hdc, &rc, g_hbrPanel);
-        // title
-        SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, g_colAccent);
-        RECT tr = { 8, 4, rc.right - 8, 20 };
-        DrawTextA(hdc, "TILESET", -1, &tr, DT_LEFT);
-        SetTextColor(hdc, g_colText);
+static void PaintPalette(HWND hwnd, HDC target, int width, int height) {
+    HDC out = CreateCompatibleDC(target);
+    HBITMAP buffer = CreateCompatibleBitmap(target, width, height);
+    if (!out || !buffer) {
+        if (buffer) DeleteObject(buffer);
+        if (out) DeleteDC(out);
+        PixelFill(target, MakeRect( 0, 0, width, height ), COL_PANEL_DARK);
+        return;
+    }
+    HBITMAP oldBuffer = (HBITMAP)SelectObject(out, buffer);
+    HDC tileDC = CreateCompatibleDC(target);
+    PixelFill(out, MakeRect( 0, 0, width, height ), COL_PANEL_DARK);
+    RECT header = { 0, 0, width, 30 };
+    PixelFill(out, header, COL_PANEL);
+    PixelFill(out, MakeRect( 0, 0, 5, 30 ), COL_ORANGE);
+    PixelFill(out, MakeRect( 5, 0, 9, 30 ), COL_CYAN);
+    PixelText(out, "TILESET // 16 PX", MakeRect( 14, 3, width - 8, 27 ), COL_ORANGE,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFont);
+    PixelFill(out, MakeRect( 0, 30, width, 32 ), COL_CYAN);
 
-        if (g_tiles.empty() || !g_tiles[0]) {
-            RECT mr = { 8, 28, rc.right - 8, rc.bottom - 8 };
-            DrawTextA(hdc, "No tileset loaded.\nUse File > Load Tileset.", -1, &mr, DT_LEFT);
-            EndPaint(hwnd, &ps); return 0;
-        }
-
-        const int pz = 24, gap = 6;
+    if (!ValidTile(0)) {
+        RECT message = { PALETTE_PAD, PALETTE_TOP + 8, width - PALETTE_PAD, height - 8 };
+        PixelText(out, "NO TILESET\n\nFile > Load Tileset\n\nBMP or PNG\n16 x 16 tiles", message,
+                  COL_MUTED, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX, g_hFont);
+    } else {
         int cols = 1, visibleRows = 1;
         PaletteMetrics(hwnd, cols, visibleRows);
-        HDC mem = CreateCompatibleDC(hdc);
+        SetStretchBltMode(out, COLORONCOLOR);
         int first = g_paletteScroll * cols;
         int last = min(g_tileCount, first + cols * visibleRows);
         for (int t = first; t < last; ++t) {
             int cc = t % cols;
             int rr = t / cols - g_paletteScroll;
-            int x = 8 + cc * (pz + gap);
-            int y = 26 + rr * (pz + gap);
-            HBITMAP o = (HBITMAP)SelectObject(mem, g_tiles[t]);
-            StretchBlt(hdc, x, y, pz, pz, mem, 0, 0, TILE, TILE, SRCCOPY);
-            SelectObject(mem, o);
+            int x = PALETTE_PAD + cc * (PALETTE_TILE + PALETTE_GAP);
+            int y = PALETTE_TOP + rr * (PALETTE_TILE + PALETTE_GAP);
+            RECT frame = { x - 2, y - 2, x + PALETTE_TILE + 2, y + PALETTE_TILE + 2 };
+            PixelBox(out, frame, t == g_curTile ? COL_TOOL_ACT : COL_TOOL, false);
+            DrawTile(out, tileDC, g_tiles[t], x, y, PALETTE_TILE, PALETTE_TILE);
             if (t == g_curTile) {
-                HPEN op = (HPEN)SelectObject(hdc, g_hPenSel);
-                SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                Rectangle(hdc, x - 1, y - 1, x + pz + 1, y + pz + 1);
-                SelectObject(hdc, op);
+                PixelSelection(out, frame);
+            } else {
+                PixelOutline(out, frame, g_hPenDark);
             }
+            char index[8];
+            snprintf(index, sizeof(index), "%03d", t);
+            RECT id = { x + 2, y + 2, x + 27, y + 15 };
+            PixelFill(out, id, COL_PANEL_DARK);
+            PixelText(out, index, id, t == g_curTile ? COL_ORANGE : COL_MUTED,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFontSmall);
         }
-        DeleteDC(mem);
+    }
+    PixelCanvasFrame(out, width, height);
+    BitBlt(target, 0, 0, width, height, out, 0, 0, SRCCOPY);
+    DeleteDC(tileDC);
+    SelectObject(out, oldBuffer);
+    DeleteObject(buffer);
+    DeleteDC(out);
+}
+
+static LRESULT CALLBACK PaletteProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC target = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        PaintPalette(hwnd, target, max(1, (int)rc.right), max(1, (int)rc.bottom));
         EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_SIZE:
+        UpdatePaletteScroll(hwnd);
+        Repaint(hwnd);
+        return 0;
     case WM_LBUTTONDOWN: {
-        if (g_tiles.empty() || !g_tiles[0]) break;
-        const int pz = 24, gap = 6;
+        if (!ValidTile(0)) break;
         int cols = 1, visibleRows = 1;
         PaletteMetrics(hwnd, cols, visibleRows);
         int mx = GET_X_LPARAM(lParam), my = GET_Y_LPARAM(lParam);
-        if (mx < 8 || my < 26) break;
-        int localX = (mx - 8) % (pz + gap);
-        int localY = (my - 26) % (pz + gap);
-        if (localX >= pz || localY >= pz) break;
-        int cc = (mx - 8) / (pz + gap);
-        int rr = (my - 26) / (pz + gap) + g_paletteScroll;
+        if (mx < PALETTE_PAD || my < PALETTE_TOP) break;
+        int localX = (mx - PALETTE_PAD) % (PALETTE_TILE + PALETTE_GAP);
+        int localY = (my - PALETTE_TOP) % (PALETTE_TILE + PALETTE_GAP);
+        if (localX >= PALETTE_TILE || localY >= PALETTE_TILE) break;
+        int cc = (mx - PALETTE_PAD) / (PALETTE_TILE + PALETTE_GAP);
+        int rr = (my - PALETTE_TOP) / (PALETTE_TILE + PALETTE_GAP) + g_paletteScroll;
         if (cc < 0 || cc >= cols || rr < 0) break;
         int t = rr * cols + cc;
         if (t >= 0 && t < g_tileCount) {
             g_curTile = t;
-            InvalidateRect(hwnd, NULL, TRUE);
+            Repaint(hwnd);
             UpdateStatus();
         }
-        break;
+        return 0;
     }
-    case WM_MOUSEWHEEL: {
+    case WM_MOUSEWHEEL:
         g_paletteScroll -= GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
         UpdatePaletteScroll(hwnd);
-        InvalidateRect(hwnd, NULL, TRUE);
-        break;
-    }
+        Repaint(hwnd);
+        return 0;
     case WM_VSCROLL: {
         int cols = 1, visibleRows = 1;
         PaletteMetrics(hwnd, cols, visibleRows);
@@ -1083,8 +1410,8 @@ static LRESULT CALLBACK PaletteProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         g_paletteScroll = max(0, min(pos, maxScroll));
         UpdatePaletteScroll(hwnd);
-        InvalidateRect(hwnd, NULL, TRUE);
-        break;
+        Repaint(hwnd);
+        return 0;
     }
     }
     return DefWindowProcA(hwnd, msg, wParam, lParam);
@@ -1099,7 +1426,30 @@ static INT_PTR CALLBACK NewDlgProc(HWND h, UINT m, WPARAM wParam, LPARAM lParam)
         buf = (int*)lParam;
         SetDlgItemInt(h, IDC_COLS, buf[0], FALSE);
         SetDlgItemInt(h, IDC_ROWS, buf[1], FALSE);
+        SetDlgItemTextA(h, 1003, "COLUMNS // TILES");
+        SetDlgItemTextA(h, 1004, "ROWS // TILES");
+        const int controls[] = { IDC_COLS, IDC_ROWS, IDOK, IDCANCEL, 1003, 1004 };
+        for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); ++i) {
+            HWND control = GetDlgItem(h, controls[i]);
+            if (control) {
+                SetWindowTheme(control, L"", L"");
+                SendMessageA(control, WM_SETFONT, (WPARAM)g_hFontSmall, TRUE);
+            }
+        }
         return TRUE;
+    }
+    if (m == WM_ERASEBKGND) {
+        HDC hdc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(h, &rc);
+        PixelFill(hdc, rc, COL_PANEL_DARK);
+        return 1;
+    }
+    if (m == WM_CTLCOLORSTATIC || m == WM_CTLCOLORBTN || m == WM_CTLCOLOREDIT) {
+        HDC hdc = (HDC)wParam;
+        SetTextColor(hdc, m == WM_CTLCOLOREDIT ? COL_CYAN : COL_TEXT);
+        SetBkColor(hdc, COL_PANEL_DARK);
+        return (LRESULT)(m == WM_CTLCOLORBTN ? g_hbrPanel : g_hbrPanelDark);
     }
     if (m == WM_COMMAND) {
         if (LOWORD(wParam) == IDOK) {
@@ -1126,8 +1476,91 @@ static void DoNewLevel() {
         g_undo.clear();
         g_scrollX = g_scrollY = 0; g_selW = 0; g_dirty = false; g_levelPath[0] = 0;
         UpdateTitle(); UpdateScrollInfo(g_hwndCanvas);
-        InvalidateRect(g_hwndCanvas, NULL, TRUE); UpdateStatus();
+        InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus();
     }
+}
+
+// ----------------------------------------------------------------------------
+//  Owner-drawn pixel controls
+// ----------------------------------------------------------------------------
+static void DrawOwnerItem(DRAWITEMSTRUCT* item) {
+    if (!item) return;
+    HDC hdc = item->hDC;
+    RECT rc = item->rcItem;
+    int id = item->itemID;
+    bool pressed = (item->itemState & ODS_SELECTED) != 0;
+    bool disabled = (item->itemState & ODS_DISABLED) != 0;
+    char text[160] = { 0 };
+    if (item->hwndItem) GetWindowTextA(item->hwndItem, text, sizeof(text));
+    if (!text[0]) {
+        const char* toolLabels[6] = { "PENCIL", "ERASER", "FILL", "PICK", "SELECT", "PASTE" };
+        const char* layerLabels[3] = { "BACKGROUND", "MAIN", "FOREGROUND" };
+        if (id >= IDC_TOOL_BASE + 1 && id <= IDC_TOOL_BASE + 6)
+            strcpy(text, toolLabels[id - IDC_TOOL_BASE - 1]);
+        else if (id >= IDC_LAYER_BASE + 1 && id <= IDC_LAYER_BASE + 3)
+            strcpy(text, layerLabels[id - IDC_LAYER_BASE - 1]);
+        else if (id >= IDC_VIS_BASE + 1 && id <= IDC_VIS_BASE + 3)
+            strcpy(text, layerLabels[id - IDC_VIS_BASE - 1]);
+        else if (id == IDC_LABEL_LAYER) strcpy(text, "ACTIVE LAYER");
+        else if (id == IDC_LABEL_VIS) strcpy(text, "LAYER VISIBILITY");
+        else if (id == IDC_BRAND) strcpy(text, "MIP//LEVEL EDITOR");
+    }
+
+    if (id >= IDC_TOOL_BASE + 1 && id <= IDC_TOOL_BASE + 6) {
+        int tool = id - IDC_TOOL_BASE - 1;
+        bool active = tool == g_tool;
+        PixelBox(hdc, rc, active ? COL_TOOL_ACT : COL_TOOL, pressed);
+        if (active) {
+            PixelFill(hdc, MakeRect(rc.left + 2, rc.top + 2, rc.right - 2, rc.top + 5), COL_ORANGE);
+            PixelFill(hdc, MakeRect(rc.left + 2, rc.top + 5, rc.left + 5, rc.bottom - 2), COL_CYAN);
+        }
+        PixelText(hdc, text, rc, disabled ? COL_MUTED : (active ? COL_ORANGE : COL_TEXT),
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFont);
+    } else if (id >= IDC_LAYER_BASE + 1 && id <= IDC_LAYER_BASE + 3) {
+        int layer = id - IDC_LAYER_BASE - 1;
+        bool active = layer == g_activeLayer;
+        PixelBox(hdc, rc, active ? COL_TOOL_ACT : COL_TOOL, pressed);
+        RECT box = MakeRect(rc.left + 7, rc.top + 7, rc.left + 17, rc.top + 17);
+        PixelOutline(hdc, box, active ? g_hPenSel : g_hPenLight);
+        if (active) PixelFill(hdc, MakeRect(box.left + 3, box.top + 3, box.right - 3, box.bottom - 3), COL_ORANGE);
+        PixelText(hdc, text, MakeRect(rc.left + 24, rc.top, rc.right - 4, rc.bottom),
+                  active ? COL_ORANGE : COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFontSmall);
+    } else if (id >= IDC_VIS_BASE + 1 && id <= IDC_VIS_BASE + 3) {
+        int layer = id - IDC_VIS_BASE - 1;
+        bool visible = g_vis[layer];
+        PixelBox(hdc, rc, visible ? COL_TOOL_ACT : COL_TOOL, pressed);
+        RECT box = MakeRect(rc.left + 7, rc.top + 7, rc.left + 17, rc.top + 17);
+        PixelOutline(hdc, box, visible ? g_hPenLight : g_hPenDark);
+        if (visible) {
+            PixelFill(hdc, MakeRect(box.left + 3, box.top + 3, box.right - 3, box.bottom - 3), COL_GREEN);
+            PixelFill(hdc, MakeRect(box.left + 5, box.top + 5, box.right - 5, box.bottom - 5), COL_PANEL_DARK);
+        }
+        PixelText(hdc, text, MakeRect(rc.left + 24, rc.top, rc.right - 4, rc.bottom),
+                  visible ? COL_GREEN : COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFontSmall);
+    } else if (id == IDC_LABEL_LAYER || id == IDC_LABEL_VIS) {
+        PixelFill(hdc, rc, COL_PANEL_DARK);
+        PixelFill(hdc, MakeRect(rc.left, rc.bottom - 2, rc.right, rc.bottom), COL_MAGENTA);
+        PixelText(hdc, text, rc, COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFontSmall);
+    } else if (id == IDC_STATUS) {
+        PixelFill(hdc, rc, COL_PANEL_DARK);
+        PixelFill(hdc, MakeRect(rc.left, rc.top, rc.right, rc.top + 2), COL_CYAN);
+        PixelText(hdc, text, MakeRect(rc.left + 8, rc.top + 3, rc.right - 8, rc.bottom - 2),
+                  COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFontSmall);
+    } else if (id == IDC_BRAND) {
+        PixelFill(hdc, rc, COL_BG);
+        for (int i = 0; i < 4; ++i) {
+            COLORREF color = i % 2 ? COL_CYAN : COL_ORANGE;
+            PixelFill(hdc, MakeRect(rc.left + i * 5, rc.top + 5, rc.left + i * 5 + 3, rc.top + 8), color);
+        }
+        PixelText(hdc, "MIP//LEVEL EDITOR", MakeRect(rc.left + 24, rc.top + 1, rc.right, rc.top + 17),
+                  COL_CYAN, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFontSmall);
+        PixelText(hdc, "16x16  //  TXT", MakeRect(rc.left + 24, rc.top + 17, rc.right, rc.bottom),
+                  COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFontSmall);
+    } else {
+        PixelBox(hdc, rc, COL_TOOL, pressed);
+        PixelText(hdc, text, rc, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFont);
+    }
+    if (item->itemState & ODS_FOCUS) PixelOutline(hdc, rc, g_hPenLight);
 }
 
 // ----------------------------------------------------------------------------
@@ -1136,45 +1569,90 @@ static void DoNewLevel() {
 static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
-        g_hFont = CreateFontA(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        g_hFont = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            DEFAULT_QUALITY, FIXED_PITCH | FF_DONTCARE, "Lucida Console");
+            NONANTIALIASED_QUALITY, FIXED_PITCH | FF_DONTCARE, "Terminal");
+        if (!g_hFont) {
+            g_hFont = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                NONANTIALIASED_QUALITY, FIXED_PITCH | FF_DONTCARE, "Lucida Console");
+        }
         if (!g_hFont) g_hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        g_hFontSmall = CreateFontA(10, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            NONANTIALIASED_QUALITY, FIXED_PITCH | FF_DONTCARE, "Terminal");
+        if (!g_hFontSmall) g_hFontSmall = g_hFont;
 
         g_hwndPalette = CreateWindowA("MIPPalette", NULL,
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL, 0, 0, 184, 100, hwnd, NULL, g_hinst, NULL);
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0, 0, 224, 100, hwnd, NULL, g_hinst, NULL);
         g_hwndCanvas = CreateWindowA("MIPCanvas", NULL,
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_HSCROLL | WS_VSCROLL, 0, 0, 100, 100, hwnd, NULL, g_hinst, NULL);
-        g_hwndStatus = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE | SS_LEFT | WS_BORDER,
-            0, 0, 100, 22, hwnd, NULL, g_hinst, NULL);
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_HSCROLL | WS_VSCROLL | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0, 0, 100, 100, hwnd, NULL, g_hinst, NULL);
+        g_hwndStatus = CreateWindowA("STATIC", "", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW | WS_BORDER,
+            0, 0, 100, 26, hwnd, (HMENU)(INT_PTR)IDC_STATUS, g_hinst, NULL);
         SetWindowTheme(g_hwndStatus, L"", L"");
-        SendMessageA(g_hwndStatus, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+        SetWindowTheme(hwnd, L"", L"");
+        SetWindowTheme(g_hwndPalette, L"", L"");
+        SetWindowTheme(g_hwndCanvas, L"", L"");
+        SendMessageA(g_hwndStatus, WM_SETFONT, (WPARAM)g_hFontSmall, TRUE);
 
         Layout();
         UpdateStatus();
         return 0;
     }
 
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        PixelFill(hdc, rc, COL_BG);
+        PixelFill(hdc, MakeRect(0, 0, rc.right, 48), COL_PANEL_DARK);
+        PixelFill(hdc, MakeRect(0, 46, rc.right, 48), COL_MAGENTA);
+        PixelFill(hdc, MakeRect(0, rc.bottom - 26, rc.right, rc.bottom), COL_PANEL_DARK);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* limits = (MINMAXINFO*)lParam;
+        limits->ptMinTrackSize.x = 900;
+        limits->ptMinTrackSize.y = 620;
+        return 0;
+    }
+
     case WM_SIZE:
         Layout();
         UpdateScrollInfo(g_hwndCanvas);
-        InvalidateRect(g_hwndCanvas, NULL, TRUE);
+        Repaint(g_hwndCanvas);
+        Repaint(hwnd);
         return 0;
+
+    case WM_DRAWITEM:
+        DrawOwnerItem((DRAWITEMSTRUCT*)lParam);
+        return TRUE;
 
     case WM_COMMAND: {
         int id = LOWORD(wParam);
         if (HIWORD(wParam) == BN_CLICKED || HIWORD(wParam) == 1) {
             if (id >= IDC_TOOL_BASE + 1 && id <= IDC_TOOL_BASE + 6) {
-                g_tool = (Tool)(id - IDC_TOOL_BASE - 1); UpdateStatus(); return 0;
+                SelectTool((Tool)(id - IDC_TOOL_BASE - 1));
+                return 0;
             }
             if (id >= IDC_LAYER_BASE + 1 && id <= IDC_LAYER_BASE + 3) {
-                g_activeLayer = id - IDC_LAYER_BASE - 1; UpdateStatus();
-                InvalidateRect(g_hwndCanvas, NULL, TRUE); return 0;
+                SelectLayer(id - IDC_LAYER_BASE - 1);
+                return 0;
             }
             if (id >= IDC_VIS_BASE + 1 && id <= IDC_VIS_BASE + 3) {
                 int l = id - IDC_VIS_BASE - 1;
-                g_vis[l] = (SendMessageA(g_hwndVis[l], BM_GETCHECK, 0, 0) == BST_CHECKED);
-                InvalidateRect(g_hwndCanvas, NULL, TRUE); return 0;
+                g_vis[l] = !g_vis[l];
+                Repaint(g_hwndVis[l]);
+                Repaint(g_hwndCanvas);
+                return 0;
             }
         }
         // menu
@@ -1213,8 +1691,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         case ID_FILE_EXIT:    SendMessageA(hwnd, WM_CLOSE, 0, 0); break;
 
         case ID_EDIT_UNDO:      Undo(); break;
-        case ID_EDIT_SELECTALL: g_selX = 0; g_selY = 0; g_selW = g_cols; g_selH = g_rows; InvalidateRect(g_hwndCanvas, NULL, TRUE); break;
-        case ID_EDIT_CLEARSEL:  g_selW = 0; g_selH = 0; InvalidateRect(g_hwndCanvas, NULL, TRUE); break;
+        case ID_EDIT_SELECTALL: g_selX = 0; g_selY = 0; g_selW = g_cols; g_selH = g_rows; InvalidateRect(g_hwndCanvas, NULL, FALSE); break;
+        case ID_EDIT_CLEARSEL:  g_selW = 0; g_selH = 0; InvalidateRect(g_hwndCanvas, NULL, FALSE); break;
         case ID_EDIT_COPYPART:  CopyPart(); break;
         case ID_EDIT_SAVEPART: {
             if (g_selW <= 0 || g_selH <= 0) {
@@ -1239,27 +1717,27 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             break;
         }
         case ID_EDIT_PASTE:
-            if (g_hasPart) { g_tool = TOOL_PART; UpdateStatus(); }
+            if (g_hasPart) SelectTool(TOOL_PART);
             else MessageBoxA(hwnd, "No part ready. Copy or Load a part first.", "MIP Editor", MB_OK | MB_ICONINFORMATION);
             break;
 
-        case ID_LAYER_BG:   g_activeLayer = L_BG;   CheckRadio(); break;
-        case ID_LAYER_MAIN: g_activeLayer = L_MAIN; CheckRadio(); break;
-        case ID_LAYER_FG:   g_activeLayer = L_FG;   CheckRadio(); break;
-        case ID_VIEW_GRID:  g_showGrid = !g_showGrid; InvalidateRect(g_hwndCanvas, NULL, TRUE); break;
+        case ID_LAYER_BG:   SelectLayer(L_BG); break;
+        case ID_LAYER_MAIN: SelectLayer(L_MAIN); break;
+        case ID_LAYER_FG:   SelectLayer(L_FG); break;
+        case ID_VIEW_GRID:  g_showGrid = !g_showGrid; Repaint(g_hwndCanvas); break;
 
         case ID_VIEW_FULL:    ToggleFullscreen(); break;
-        case ID_VIEW_ZIN:     g_scale = min(8, g_scale + 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, TRUE); UpdateStatus(); break;
-        case ID_VIEW_ZOUT:    g_scale = max(1, g_scale - 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, TRUE); UpdateStatus(); break;
-        case ID_VIEW_ZRESET:  g_scale = 2; UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, TRUE); UpdateStatus(); break;
+        case ID_VIEW_ZIN:     g_scale = min(8, g_scale + 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); break;
+        case ID_VIEW_ZOUT:    g_scale = max(1, g_scale - 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); break;
+        case ID_VIEW_ZRESET:  g_scale = 2; UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); break;
 
         case ID_HELP_ABOUT:
             MessageBoxA(hwnd,
-                "MIP Editor\n\n"
-                "Dark Amiga-style tile level editor.\n"
+                "MIP//LEVEL EDITOR - Amiga pixel-art workspace.\n\n"
                 "Everything saves as plain .txt.\n\n"
                 "16x16 tiles  -  tile 0 = background colour.\n"
                 "Layers: Background / Main / Foreground (no parallax).\n"
+                "Middle-drag the canvas to move the camera.\n"
                 "Select a region, save it as a .txt part, reuse it later.\n\n"
                 "Shortcuts:  Ctrl+N/O/S/T  Ctrl+Z  F11  Ctrl+G  +/-/0  Esc",
                 "About - MIP Editor", MB_OK);
@@ -1292,23 +1770,25 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             case 'T': { char p[MAX_PATH] = { 0 }; if (OpenDlg(p, FILTER_IMG, "bmp")) LoadTileset(p); return 0; }
             case 'Z': Undo(); return 0;
-            case 'A': g_selX = 0; g_selY = 0; g_selW = g_cols; g_selH = g_rows; InvalidateRect(g_hwndCanvas, NULL, TRUE); return 0;
-            case 'G': g_showGrid = !g_showGrid; InvalidateRect(g_hwndCanvas, NULL, TRUE); return 0;
+            case 'A': g_selX = 0; g_selY = 0; g_selW = g_cols; g_selH = g_rows; InvalidateRect(g_hwndCanvas, NULL, FALSE); return 0;
+            case 'G': g_showGrid = !g_showGrid; InvalidateRect(g_hwndCanvas, NULL, FALSE); return 0;
             }
         }
         switch (wParam) {
         case VK_F11: ToggleFullscreen(); return 0;
-        case VK_ESCAPE: g_selW = 0; g_selH = 0; InvalidateRect(g_hwndCanvas, NULL, TRUE); return 0;
-        case VK_OEM_PLUS:  g_scale = min(8, g_scale + 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, TRUE); UpdateStatus(); return 0;
-        case VK_OEM_MINUS: g_scale = max(1, g_scale - 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, TRUE); UpdateStatus(); return 0;
-        case '0': g_scale = 2; UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, TRUE); UpdateStatus(); return 0;
-        case '1': g_activeLayer = L_BG;   CheckRadio(); InvalidateRect(g_hwndCanvas, NULL, TRUE); UpdateStatus(); return 0;
-        case '2': g_activeLayer = L_MAIN; CheckRadio(); InvalidateRect(g_hwndCanvas, NULL, TRUE); UpdateStatus(); return 0;
-        case '3': g_activeLayer = L_FG;   CheckRadio(); InvalidateRect(g_hwndCanvas, NULL, TRUE); UpdateStatus(); return 0;
-        case 'B': g_tool = TOOL_PENCIL; UpdateStatus(); return 0;
-        case 'E': g_tool = TOOL_ERASER; UpdateStatus(); return 0;
-        case 'F': g_tool = TOOL_FILL;   UpdateStatus(); return 0;
-        case 'I': g_tool = TOOL_PICK;   UpdateStatus(); return 0;
+        case VK_ESCAPE: g_selW = 0; g_selH = 0; InvalidateRect(g_hwndCanvas, NULL, FALSE); return 0;
+        case VK_OEM_PLUS:  g_scale = min(8, g_scale + 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); return 0;
+        case VK_OEM_MINUS: g_scale = max(1, g_scale - 1); UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); return 0;
+        case '0': g_scale = 2; UpdateScrollInfo(g_hwndCanvas); InvalidateRect(g_hwndCanvas, NULL, FALSE); UpdateStatus(); return 0;
+        case '1': SelectLayer(L_BG);   return 0;
+        case '2': SelectLayer(L_MAIN); return 0;
+        case '3': SelectLayer(L_FG);   return 0;
+        case 'B': SelectTool(TOOL_PENCIL); return 0;
+        case 'E': SelectTool(TOOL_ERASER); return 0;
+        case 'F': SelectTool(TOOL_FILL);   return 0;
+        case 'I': SelectTool(TOOL_PICK);   return 0;
+        case 'S': SelectTool(TOOL_SELECT); return 0;
+        case 'P': if (g_hasPart) SelectTool(TOOL_PART); return 0;
         }
         return 0;
     }
@@ -1317,7 +1797,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_CTLCOLORSTATIC: {
         HDC hdc = (HDC)wParam;
         SetTextColor(hdc, g_colText);
-        SetBkColor(hdc, RGB(28, 24, 38));
+        SetBkColor(hdc, COL_PANEL_DARK);
         return (LRESULT)g_hbrPanel;
     }
 
@@ -1341,12 +1821,6 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         return 0;
     }
     return DefWindowProcA(hwnd, msg, wParam, lParam);
-}
-
-// helper declared after MainProc to keep ordering simple
-static void CheckRadio() {
-    for (int i = 0; i < 3; i++)
-        SendMessageA(g_hwndLayer[i], BM_SETCHECK, (i == g_activeLayer) ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -1386,16 +1860,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nS
         GdiplusStartup(&g_gdiToken, &gsi, NULL);
     }
 
-    g_hbrBg     = CreateSolidBrush(RGB(18, 16, 24));
-    g_hbrPanel  = CreateSolidBrush(RGB(28, 24, 38));
-    g_hbrCanvas = CreateSolidBrush(RGB(12, 11, 18));
-    g_hbrSel    = CreateSolidBrush(RGB(90, 205, 255));
-    g_hPenSel   = CreatePen(PS_SOLID, 2, RGB(255, 130, 40));
+    g_hbrBg      = CreateSolidBrush(COL_BG);
+    g_hbrPanel   = CreateSolidBrush(COL_PANEL);
+    g_hbrPanelDark = CreateSolidBrush(COL_PANEL_DARK);
+    g_hbrCanvas  = CreateSolidBrush(COL_CANVAS);
+    g_hPenSel    = CreatePen(PS_SOLID, 2, COL_ORANGE);
+    g_hPenGrid   = CreatePen(PS_SOLID, 1, COL_GRID);
+    g_hPenLight  = CreatePen(PS_SOLID, 1, COL_CYAN);
+    g_hPenDark   = CreatePen(PS_SOLID, 1, RGB(3, 4, 12));
 
     WNDCLASSEXA wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = MainProc;
     wc.hInstance = hInstance;
     wc.hbrBackground = g_hbrBg;
@@ -1406,7 +1883,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nS
     WNDCLASSEXA wcp;
     memset(&wcp, 0, sizeof(wcp));
     wcp.cbSize = sizeof(wcp);
-    wcp.style = CS_HREDRAW | CS_VREDRAW;
+    wcp.style = CS_DBLCLKS;
     wcp.lpfnWndProc = PaletteProc;
     wcp.hInstance = hInstance;
     wcp.hbrBackground = g_hbrPanel;
@@ -1417,7 +1894,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nS
     WNDCLASSEXA wcc;
     memset(&wcc, 0, sizeof(wcc));
     wcc.cbSize = sizeof(wcc);
-    wcc.style = CS_HREDRAW | CS_VREDRAW;
+    wcc.style = CS_DBLCLKS;
     wcc.lpfnWndProc = CanvasProc;
     wcc.hInstance = hInstance;
     wcc.hbrBackground = g_hbrCanvas;
@@ -1429,7 +1906,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nS
     g_hMenu = LoadMenuA(hInstance, MAKEINTRESOURCEA(IDR_MAINMENU));
 
     g_hwndMain = CreateWindowExA(0, "MIPEditor", "MIP Editor - Untitled",
-        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1200, 760,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1200, 760,
         NULL, g_hMenu, hInstance, NULL);
     if (!g_hwndMain) return 1;
 

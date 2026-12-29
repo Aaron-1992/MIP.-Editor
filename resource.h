@@ -40,6 +40,10 @@
 // Control ids
 #define IDC_TOOL_BASE 5000   // +1..+6
 #define IDC_LAYER_BASE 5100  // +1..+3
-#define IDC_VIS_BASE  5200   // +1..+3
+#define IDC_VIS_BASE  5200  // +1..+3
+#define IDC_LABEL_LAYER 5300
+#define IDC_LABEL_VIS   5301
+#define IDC_STATUS      5302
+#define IDC_BRAND       5303
 
 #endif

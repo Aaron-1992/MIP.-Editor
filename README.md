@@ -50,8 +50,12 @@ outside the current level are clipped.
 
 - Pencil, eraser, flood fill, tile picker, rectangular selection, and part
   stamping tools.
+- Middle-drag on the canvas to move the camera. The hand cursor and mouse
+  capture keep dragging smooth, even when the pointer leaves the window.
 - Zoom from 1x to 8x with the View menu, `+`/`-`, `0` to reset, or Ctrl+mouse
   wheel. The mouse wheel scrolls the canvas without Ctrl.
+- The tileset selector uses large 48x48 previews (3x the source tiles), with
+  crisp nearest-neighbor scaling and pixel-beveled selection brackets.
 - Grid toggle (`Ctrl+G`), undo (`Ctrl+Z`), select all (`Ctrl+A`), and clear
   selection (`Esc` or Delete).
 - Fullscreen (`F11`), BMP export (`Ctrl+E`), and a status bar showing the
@@ -60,8 +64,10 @@ outside the current level are clipped.
   `P` paste/stamp. Number keys `1`, `2`, and `3` select Background, Main, and
   Foreground.
 
-The interface uses a dark purple/charcoal palette with copper and cyan accents
-for a pixel-art Amiga-inspired look.
+The interface uses a dark navy/charcoal palette with copper, cyan, magenta,
+and green accents. Owner-drawn controls, hard-edged bevels, non-antialiased
+fonts, and buffered painting give it a pixel-art Amiga-inspired look without
+flicker. No built-in artwork is required; your tileset supplies the pixels.
 
 ## Build from source
 
