@@ -195,6 +195,12 @@ static void SetPath(char* dest, const char* src) {
 }
 static int cellSize() { return TILE * g_scale; }
 
+static int FloorDivInt(int value, int divisor) {
+    int quotient = value / divisor;
+    if (value < 0 && value % divisor != 0) --quotient;
+    return quotient;
+}
+
 static RECT LevelToCanvasRect(int x, int y, int w, int h) {
     if (g_fitMode) {
         double left = g_fitBounds.left + x * TILE * g_fitScale;
@@ -318,16 +324,42 @@ static void PixelOutline(HDC hdc, RECT r, HPEN pen) {
 
 static void PixelDashedRect(HDC hdc, RECT r) {
     if (r.right <= r.left || r.bottom <= r.top) return;
-    HPEN old = (HPEN)SelectObject(hdc, g_hPenSel);
-    for (int x = r.left; x < r.right; x += 8) {
-        int x2 = min(x + 4, (int)r.right);
-        MoveToEx(hdc, x, r.top, NULL); LineTo(hdc, x2, r.top);
-        MoveToEx(hdc, x, r.bottom - 1, NULL); LineTo(hdc, x2, r.bottom - 1);
+
+    // A selection can be much larger than the dirty rectangle.  Keep the
+    // original eight-pixel dash phase, but skip dashes that cannot intersect
+    // the HDC clip instead of walking the entire perimeter on every repaint.
+    RECT clip;
+    int clipType = GetClipBox(hdc, &clip);
+    if (clipType == NULLREGION) return;
+    bool useClip = clipType == SIMPLEREGION || clipType == COMPLEXREGION;
+    int firstX = r.left, firstY = r.top;
+    if (useClip) {
+        RECT intersection;
+        if (!IntersectRect(&intersection, &r, &clip)) return;
+        int minX = max(r.left, clip.left - 4);
+        int minY = max(r.top, clip.top - 4);
+        firstX = r.left + ((minX - r.left) / 8) * 8;
+        firstY = r.top + ((minY - r.top) / 8) * 8;
     }
-    for (int y = r.top; y < r.bottom; y += 8) {
+
+    HPEN old = (HPEN)SelectObject(hdc, g_hPenSel);
+    for (int x = firstX; x < r.right && (!useClip || x <= clip.right); x += 8) {
+        int x2 = min(x + 4, (int)r.right);
+        if (!useClip || (r.top >= clip.top && r.top <= clip.bottom)) {
+            MoveToEx(hdc, x, r.top, NULL); LineTo(hdc, x2, r.top);
+        }
+        if (!useClip || (r.bottom - 1 >= clip.top && r.bottom - 1 <= clip.bottom)) {
+            MoveToEx(hdc, x, r.bottom - 1, NULL); LineTo(hdc, x2, r.bottom - 1);
+        }
+    }
+    for (int y = firstY; y < r.bottom && (!useClip || y <= clip.bottom); y += 8) {
         int y2 = min(y + 4, (int)r.bottom);
-        MoveToEx(hdc, r.left, y, NULL); LineTo(hdc, r.left, y2);
-        MoveToEx(hdc, r.right - 1, y, NULL); LineTo(hdc, r.right - 1, y2);
+        if (!useClip || (r.left >= clip.left && r.left <= clip.right)) {
+            MoveToEx(hdc, r.left, y, NULL); LineTo(hdc, r.left, y2);
+        }
+        if (!useClip || (r.right - 1 >= clip.left && r.right - 1 <= clip.right)) {
+            MoveToEx(hdc, r.right - 1, y, NULL); LineTo(hdc, r.right - 1, y2);
+        }
     }
     SelectObject(hdc, old);
 }
@@ -357,9 +389,12 @@ static void PixelCanvasFrame(HDC hdc, int width, int height) {
     PixelFill(hdc, MakeRect(width - 6, 2, width - 2, 6), COL_ORANGE);
 }
 
+static RECT SelectionLabelRect(RECT r) {
+    return MakeRect(r.left + 3, r.top + 3, r.left + 77, r.top + 21);
+}
+
 static void SelectionLabel(HDC hdc, RECT r, const char* text) {
-    int width = 74, height = 18;
-    RECT label = { r.left + 3, r.top + 3, r.left + 3 + width, r.top + 3 + height };
+    RECT label = SelectionLabelRect(r);
     PixelFill(hdc, label, COL_PANEL_DARK);
     PixelOutline(hdc, label, g_hPenDark);
     PixelText(hdc, text, label, COL_ORANGE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFontSmall);
@@ -369,11 +404,81 @@ static void Repaint(HWND h) {
     if (h) InvalidateRect(h, NULL, FALSE);
 }
 
+static void RepaintCanvasRegion(RECT r) {
+    if (!g_hwndCanvas) return;
+    RECT client, clipped;
+    GetClientRect(g_hwndCanvas, &client);
+    if (IntersectRect(&clipped, &r, &client))
+        InvalidateRect(g_hwndCanvas, &clipped, FALSE);
+}
+
+static void RepaintCanvasCell(int x, int y, int w, int h) {
+    RECT r = LevelToCanvasRect(x, y, w, h);
+    r.left -= 2; r.top -= 2; r.right += 2; r.bottom += 2;
+    RepaintCanvasRegion(r);
+}
+
+// Selection and part previews also draw a label beside their top-left corner.
+// Include that label when invalidating an old or new overlay, otherwise its
+// pixels can be left behind when the overlay moves or changes size.
+static RECT CanvasOverlayBounds(RECT r) {
+    RECT label = SelectionLabelRect(r), bounds;
+    UnionRect(&bounds, &r, &label);
+    bounds.left -= 2; bounds.top -= 2;
+    bounds.right += 2; bounds.bottom += 2;
+    return bounds;
+}
+
+static void RepaintCanvasOverlayChange(RECT oldRect, RECT newRect, bool hadOld, bool hasNew) {
+    RECT dirty = { 0, 0, 0, 0 };
+    bool haveDirty = false;
+    if (hadOld) {
+        dirty = CanvasOverlayBounds(oldRect);
+        haveDirty = true;
+    }
+    if (hasNew) {
+        RECT next = CanvasOverlayBounds(newRect);
+        if (!haveDirty) {
+            dirty = next;
+        } else {
+            RECT joined;
+            if (UnionRect(&joined, &dirty, &next)) {
+                dirty = joined;
+            } else {
+                RepaintCanvasRegion(dirty);
+                RepaintCanvasRegion(next);
+                return;
+            }
+        }
+        haveDirty = true;
+    }
+    if (haveDirty) RepaintCanvasRegion(dirty);
+}
+
+static void RedrawControl(HWND h) {
+    if (h) RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+}
+
 static void RefreshControlVisuals() {
-    for (int i = 0; i < 6; ++i) Repaint(g_hwndTool[i]);
+    const char* toolLabels[6] = { "PENCIL", "ERASER", "FILL", "PICK", "SELECT", "PASTE" };
+    const char* layerLabels[3] = { "BACKGROUND", "MAIN", "FOREGROUND" };
+    char caption[160];
+    for (int i = 0; i < 6; ++i) {
+        if (!g_hwndTool[i]) continue;
+        snprintf(caption, sizeof(caption), "%s%s", toolLabels[i], i == g_tool ? "  >" : "");
+        SetWindowTextA(g_hwndTool[i], caption);
+        RedrawControl(g_hwndTool[i]);
+    }
     for (int i = 0; i < 3; ++i) {
-        Repaint(g_hwndLayer[i]);
-        Repaint(g_hwndVis[i]);
+        if (g_hwndLayer[i]) {
+            snprintf(caption, sizeof(caption), "%s%s", layerLabels[i], i == g_activeLayer ? "  *" : "");
+            SetWindowTextA(g_hwndLayer[i], caption);
+            RedrawControl(g_hwndLayer[i]);
+        }
+        if (g_hwndVis[i]) {
+            SetWindowTextA(g_hwndVis[i], g_vis[i] ? "[X] ON" : "[ ] OFF");
+            RedrawControl(g_hwndVis[i]);
+        }
     }
     Repaint(g_hwndLblLayer);
     Repaint(g_hwndLblVis);
@@ -385,6 +490,8 @@ static void UpdateTitle() {
     char t[600];
     const char* name = g_levelPath[0] ? g_levelPath : "Untitled";
     snprintf(t, sizeof(t), "MIP Editor - %s%s", name, g_dirty ? " *" : "");
+    char old[600] = { 0 };
+    if (GetWindowTextA(g_hwndMain, old, sizeof(old)) && strcmp(old, t) == 0) return;
     SetWindowTextA(g_hwndMain, t);
 }
 
@@ -401,28 +508,36 @@ static void UpdateStatus() {
         toolname[g_tool], layname[g_activeLayer], g_curTile, g_tileCount, zoom,
         g_hoverX, g_hoverY, g_tilesetPath[0] ? g_tilesetPath : "(none)",
         g_hasPart ? " | Part ready (click to stamp)" : "");
+    char old[300] = { 0 };
+    if (GetWindowTextA(g_hwndStatus, old, sizeof(old)) && strcmp(old, s) == 0) return;
     SetWindowTextA(g_hwndStatus, s);
     Repaint(g_hwndStatus);
 }
 
 static void SelectTool(Tool tool) {
+    Tool oldTool = g_tool;
     g_tool = tool;
     RefreshControlVisuals();
-    Repaint(g_hwndCanvas);
+    // Tool changes do not alter the level pixels; only part preview needs a
+    // canvas repaint.  Avoid an expensive full render on every tool click.
+    if (oldTool == TOOL_PART || tool == TOOL_PART) Repaint(g_hwndCanvas);
     UpdateStatus();
 }
 
 static void SelectLayer(int layer) {
     g_activeLayer = max((int)L_BG, min((int)L_FG, layer));
     RefreshControlVisuals();
-    Repaint(g_hwndCanvas);
+    // The active layer changes editing target, not the rendered pixels.
     UpdateStatus();
 }
 
-static void SetLayerVal(int L, int x, int y, int v) {
-    if (x < 0 || y < 0 || x >= g_cols || y >= g_rows) return;
-    g_layer[L][y * g_cols + x] = v;
+static bool SetLayerVal(int L, int x, int y, int v) {
+    if (x < 0 || y < 0 || x >= g_cols || y >= g_rows) return false;
+    int& cell = g_layer[L][y * g_cols + x];
+    if (cell == v) return false;
+    cell = v;
     g_dirty = true;
+    return true;
 }
 static int GetLayerVal(int L, int x, int y) {
     if (x < 0 || y < 0 || x >= g_cols || y >= g_rows) return -1;
@@ -797,12 +912,15 @@ static void CopyPart() {
 static void StampPart(int cx, int cy) {
     if (!g_hasPart) return;
     PushUndo();
+    bool changed = false;
     for (int l = 0; l < 3; l++)
         for (int y = 0; y < g_part.h; y++)
             for (int x = 0; x < g_part.w; x++)
-                SetLayerVal(l, cx + x, cy + y, g_part.L[l][(size_t)y * g_part.w + x]);
-    InvalidateRect(g_hwndCanvas, NULL, FALSE);
-    UpdateTitle(); UpdateStatus();
+                changed = SetLayerVal(l, cx + x, cy + y, g_part.L[l][(size_t)y * g_part.w + x]) || changed;
+    if (changed) {
+        RepaintCanvasCell(cx, cy, g_part.w, g_part.h);
+        UpdateTitle(); UpdateStatus();
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1216,8 +1334,8 @@ static void CompositeTilePixel(unsigned char* dst, int tileIndex, int localX, in
     BlendPixel(dst, src);
 }
 
-static bool DrawFitLevel(HDC out, int width, int height) {
-    if (!g_srcRGBA || g_fitScale <= 0.0) return false;
+static bool DrawFitLevel(HDC out, int width, int height, const RECT& paint) {
+    if (!g_srcRGBA || g_fitScale <= 0.0 || paint.right <= paint.left || paint.bottom <= paint.top) return false;
     BitmapData data;
     Rect lockRect(0, 0, g_srcRGBA->GetWidth(), g_srcRGBA->GetHeight());
     if (g_srcRGBA->LockBits(&lockRect, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok)
@@ -1244,12 +1362,11 @@ static bool DrawFitLevel(HDC out, int width, int height) {
     }
 
     HGDIOBJ old = SelectObject(dc, dib);
-    RECT all = { 0, 0, width, height };
-    FillRect(dc, &all, g_hbrCanvas);
+    FillRect(dc, &paint, g_hbrCanvas);
     unsigned char* pixels = (unsigned char*)bits;
     int stride = width * 4;
-    int x0 = max(0, (int)g_fitBounds.left), y0 = max(0, (int)g_fitBounds.top);
-    int x1 = min(width, (int)g_fitBounds.right), y1 = min(height, (int)g_fitBounds.bottom);
+    int x0 = max((int)paint.left, (int)g_fitBounds.left), y0 = max((int)paint.top, (int)g_fitBounds.top);
+    int x1 = min((int)paint.right, (int)g_fitBounds.right), y1 = min((int)paint.bottom, (int)g_fitBounds.bottom);
     for (int y = y0; y < y1; ++y) {
         int sourceY = (int)((y - g_fitBounds.top) / g_fitScale);
         if (sourceY < 0 || sourceY >= g_rows * TILE) continue;
@@ -1286,7 +1403,8 @@ static bool DrawFitLevel(HDC out, int width, int height) {
         }
     }
     GdiFlush(); // make direct DIB writes visible to GDI before BitBlt
-    bool drawn = BitBlt(out, 0, 0, width, height, dc, 0, 0, SRCCOPY) != 0;
+    bool drawn = BitBlt(out, paint.left, paint.top, paint.right - paint.left, paint.bottom - paint.top,
+                        dc, paint.left, paint.top, SRCCOPY) != 0;
     SelectObject(dc, old);
     DeleteDC(dc);
     DeleteObject(dib);
@@ -1298,9 +1416,12 @@ static bool DrawFitLevel(HDC out, int width, int height) {
 // ----------------------------------------------------------------------------
 //  Canvas window procedure
 // ----------------------------------------------------------------------------
-static void DrawCanvasContents(HDC out, HDC tileDC, int width, int height) {
+static void DrawCanvasContents(HDC out, HDC tileDC, int width, int height, const RECT& paint) {
     RECT rc = { 0, 0, width, height };
-    PixelFill(out, rc, COL_CANVAS);
+    RECT clip;
+    if (!IntersectRect(&clip, &rc, &paint)) return;
+    PixelFill(out, clip, COL_CANVAS);
+    IntersectClipRect(out, clip.left, clip.top, clip.right, clip.bottom);
 
     if (!ValidTile(0)) {
         int cx = width / 2, cy = height / 2;
@@ -1325,18 +1446,22 @@ static void DrawCanvasContents(HDC out, HDC tileDC, int width, int height) {
 
     const int cell = cellSize();
     SetStretchBltMode(out, COLORONCOLOR);
-    int firstCol = max(0, g_scrollX / cell);
-    int firstRow = max(0, g_scrollY / cell);
-    int lastCol = min(g_cols - 1, (int)((g_scrollX + width) / cell));
-    int lastRow = min(g_rows - 1, (int)((g_scrollY + height) / cell));
     bool fitDrawn = false;
     if (g_fitMode) {
-        fitDrawn = DrawFitLevel(out, width, height);
+        fitDrawn = DrawFitLevel(out, width, height, clip);
         if (!fitDrawn) {
             g_fitMode = false; // use the normal renderer as a fallback
             UpdateScrollInfo(g_hwndCanvas);
         }
     }
+    // Calculate visible cells after a possible fit-to-normal fallback so the
+    // ranges always use the current scroll position.
+    int viewLeft = g_scrollX + clip.left, viewTop = g_scrollY + clip.top;
+    int viewRight = g_scrollX + clip.right, viewBottom = g_scrollY + clip.bottom;
+    int firstCol = max(0, viewLeft / cell);
+    int firstRow = max(0, viewTop / cell);
+    int lastCol = min(g_cols - 1, viewRight / cell);
+    int lastRow = min(g_rows - 1, viewBottom / cell);
     Graphics* tileGraphics = fitDrawn ? NULL : CreateTileGraphics(out);
 
     if (!fitDrawn) {
@@ -1356,10 +1481,18 @@ static void DrawCanvasContents(HDC out, HDC tileDC, int width, int height) {
 
     // Draw the reusable-part preview with the same alpha-aware path.
     if (g_tool == TOOL_PART && g_hasPart && g_hoverX >= 0 && g_hoverY >= 0) {
-        for (int py = 0; py < g_part.h; ++py) {
-            for (int px = 0; px < g_part.w; ++px) {
+        // Only visit part cells whose screen rectangles intersect the dirty
+        // viewport.  A large copied part must not be walked in full on every
+        // pencil or selection repaint.
+        int partFirstX = max(0, FloorDivInt(clip.left + g_scrollX, cell) - g_hoverX);
+        int partLastX = min(g_part.w - 1, FloorDivInt(clip.right - 1 + g_scrollX, cell) - g_hoverX);
+        int partFirstY = max(0, FloorDivInt(clip.top + g_scrollY, cell) - g_hoverY);
+        int partLastY = min(g_part.h - 1, FloorDivInt(clip.bottom - 1 + g_scrollY, cell) - g_hoverY);
+        for (int py = partFirstY; py <= partLastY; ++py) {
+            for (int px = partFirstX; px <= partLastX; ++px) {
                 int dx = (g_hoverX + px) * cell - g_scrollX;
                 int dy = (g_hoverY + py) * cell - g_scrollY;
+                if (dx + cell <= clip.left || dy + cell <= clip.top || dx >= clip.right || dy >= clip.bottom) continue;
                 DrawTile(out, tileDC, 0, dx, dy, cell, cell, tileGraphics);
                 for (int l = 0; l < 3; ++l) {
                     if (!g_vis[l]) continue;
@@ -1379,12 +1512,18 @@ static void DrawCanvasContents(HDC out, HDC tileDC, int width, int height) {
     if (g_showGrid && (!fitDrawn || g_fitScale * TILE >= 4.0)) {
         HPEN oldGrid = (HPEN)SelectObject(out, g_hPenGrid);
         if (fitDrawn) {
-            // At this scale the whole fitted level has a bounded number of
-            // visible cells, so drawing the grid does not reintroduce a
-            // 4096x4096 per-cell paint cost on a normal-sized canvas.
-            for (int y = 0; y < g_rows; ++y) {
-                for (int x = 0; x < g_cols; ++x) {
+            // Invert the fit transform for just the dirty viewport.  The
+            // one-cell margin covers the floor/ceil rounding in
+            // LevelToCanvasRect without walking the whole level.
+            double fittedCell = TILE * g_fitScale;
+            int gridFirstCol = max(0, (int)floor((clip.left - g_fitBounds.left) / fittedCell) - 1);
+            int gridLastCol = min(g_cols - 1, (int)floor((clip.right - 1 - g_fitBounds.left) / fittedCell) + 1);
+            int gridFirstRow = max(0, (int)floor((clip.top - g_fitBounds.top) / fittedCell) - 1);
+            int gridLastRow = min(g_rows - 1, (int)floor((clip.bottom - 1 - g_fitBounds.top) / fittedCell) + 1);
+            for (int y = gridFirstRow; y <= gridLastRow; ++y) {
+                for (int x = gridFirstCol; x <= gridLastCol; ++x) {
                     RECT cr = LevelToCanvasRect(x, y, 1, 1);
+                    if (cr.right <= clip.left || cr.bottom <= clip.top || cr.left >= clip.right || cr.top >= clip.bottom) continue;
                     MoveToEx(out, cr.left, cr.top, NULL); LineTo(out, cr.right, cr.top);
                     MoveToEx(out, cr.left, cr.top, NULL); LineTo(out, cr.left, cr.bottom);
                 }
@@ -1435,18 +1574,23 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         RECT rc;
         GetClientRect(hwnd, &rc);
         int width = max(1, (int)rc.right), height = max(1, (int)rc.bottom);
+        RECT paint = ps.rcPaint;
+        if (paint.right <= paint.left || paint.bottom <= paint.top) paint = rc;
+        RECT damaged;
+        if (!IntersectRect(&damaged, &paint, &rc)) damaged = rc;
         HDC out = CreateCompatibleDC(target);
         HBITMAP buffer = CreateCompatibleBitmap(target, width, height);
         if (out && buffer) {
             HBITMAP oldBuffer = (HBITMAP)SelectObject(out, buffer);
             HDC tileDC = CreateCompatibleDC(target);
-            DrawCanvasContents(out, tileDC, width, height);
-            BitBlt(target, 0, 0, width, height, out, 0, 0, SRCCOPY);
+            DrawCanvasContents(out, tileDC, width, height, damaged);
+            BitBlt(target, damaged.left, damaged.top, damaged.right - damaged.left, damaged.bottom - damaged.top,
+                   out, damaged.left, damaged.top, SRCCOPY);
             DeleteDC(tileDC);
             SelectObject(out, oldBuffer);
             DeleteObject(buffer);
         } else {
-            PixelFill(target, rc, COL_CANVAS);
+            PixelFill(target, damaged, COL_CANVAS);
             if (buffer) DeleteObject(buffer);
         }
         if (out) DeleteDC(out);
@@ -1502,6 +1646,9 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         }
         if (g_tool == TOOL_SELECT) {
+            RECT oldSelection = { 0, 0, 0, 0 };
+            bool hadSelection = g_selW > 0 && g_selH > 0;
+            if (hadSelection) oldSelection = LevelToCanvasRect(g_selX, g_selY, g_selW, g_selH);
             g_selecting = true;
             g_anchorX = cx;
             g_anchorY = cy;
@@ -1509,15 +1656,18 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             g_selY = cy;
             g_selW = g_selH = 1;
             SetCapture(hwnd);
-            Repaint(hwnd);
+            RECT newSelection = LevelToCanvasRect(g_selX, g_selY, g_selW, g_selH);
+            RepaintCanvasOverlayChange(oldSelection, newSelection, hadSelection, true);
             return 0;
         }
         PushUndo();
         g_drawing = true;
         SetCapture(hwnd);
-        SetLayerVal(g_activeLayer, cx, cy, (g_tool == TOOL_ERASER) ? -1 : g_curTile);
-        Repaint(hwnd);
-        UpdateTitle();
+        bool changed = SetLayerVal(g_activeLayer, cx, cy, (g_tool == TOOL_ERASER) ? -1 : g_curTile);
+        if (changed) {
+            RepaintCanvasCell(cx, cy, 1, 1);
+            UpdateTitle();
+        }
         return 0;
     }
 
@@ -1534,6 +1684,13 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         }
 
+        int previousHoverX = g_hoverX, previousHoverY = g_hoverY;
+        RECT oldSelection = { 0, 0, 0, 0 }, oldPart = { 0, 0, 0, 0 };
+        bool hadSelection = g_selecting && g_selW > 0 && g_selH > 0;
+        if (hadSelection) oldSelection = LevelToCanvasRect(g_selX, g_selY, g_selW, g_selH);
+        bool hadPartPreview = g_tool == TOOL_PART && g_hasPart && previousHoverX >= 0 && previousHoverY >= 0;
+        if (hadPartPreview) oldPart = LevelToCanvasRect(previousHoverX, previousHoverY, g_part.w, g_part.h);
+
         int cx = -1, cy = -1;
         CanvasToLevelCell(mx, my, cx, cy);
         bool changed = (cx != g_hoverX || cy != g_hoverY);
@@ -1542,9 +1699,10 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         int editX = max(0, min(cx, g_cols - 1));
         int editY = max(0, min(cy, g_rows - 1));
         if (g_drawing && (g_tool == TOOL_PENCIL || g_tool == TOOL_ERASER)) {
-            SetLayerVal(g_activeLayer, editX, editY, (g_tool == TOOL_ERASER) ? -1 : g_curTile);
-            Repaint(hwnd);
-            UpdateTitle();
+            if (SetLayerVal(g_activeLayer, editX, editY, (g_tool == TOOL_ERASER) ? -1 : g_curTile)) {
+                RepaintCanvasCell(editX, editY, 1, 1);
+                UpdateTitle();
+            }
         } else if (g_selecting) {
             int x0 = min(g_anchorX, editX), y0 = min(g_anchorY, editY);
             int x1 = max(g_anchorX, editX), y1 = max(g_anchorY, editY);
@@ -1552,9 +1710,13 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             g_selY = y0;
             g_selW = x1 - x0 + 1;
             g_selH = y1 - y0 + 1;
-            Repaint(hwnd);
+            RECT newSelection = LevelToCanvasRect(g_selX, g_selY, g_selW, g_selH);
+            RepaintCanvasOverlayChange(oldSelection, newSelection, hadSelection, true);
         } else if (g_tool == TOOL_PART && g_hasPart && changed) {
-            Repaint(hwnd);
+            bool hasNewPart = g_hoverX >= 0 && g_hoverY >= 0;
+            RECT newPart = { 0, 0, 0, 0 };
+            if (hasNewPart) newPart = LevelToCanvasRect(g_hoverX, g_hoverY, g_part.w, g_part.h);
+            RepaintCanvasOverlayChange(oldPart, newPart, hadPartPreview, hasNewPart);
         }
         if (changed) UpdateStatus();
         return 0;
@@ -1938,6 +2100,8 @@ static void DrawOwnerItem(DRAWITEMSTRUCT* item) {
     if (!text[0]) {
         if (id >= IDC_TOOL_BASE + 1 && id <= IDC_TOOL_BASE + 6)
             strcpy(text, toolLabels[id - IDC_TOOL_BASE - 1]);
+        else if (id >= IDC_LAYER_BASE + 1 && id <= IDC_LAYER_BASE + 3)
+            strcpy(text, layerLabels[id - IDC_LAYER_BASE - 1]);
         else if (id == IDC_LABEL_LAYER) strcpy(text, "LAYER / VISIBILITY");
         else if (id == IDC_LABEL_VIS) strcpy(text, "White = active layer");
         else if (id == IDC_BRAND) strcpy(text, "MIP EDITOR");
@@ -1955,7 +2119,7 @@ static void DrawOwnerItem(DRAWITEMSTRUCT* item) {
         bool active = layer == g_activeLayer;
         PixelBox(hdc, rc, active ? COL_TOOL_ACT : COL_TOOL, pressed);
         PixelOutline(hdc, rc, active ? g_hPenDark : g_hPenLight);
-        PixelText(hdc, layerLabels[layer],
+        PixelText(hdc, text[0] ? text : layerLabels[layer],
                   MakeRect(rc.left + 10, rc.top + 3, rc.right - 8, rc.top + 23),
                   active ? COL_BG : COL_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, g_hFont);
         PixelText(hdc, active ? "ACTIVE" : "SELECT",
@@ -2083,7 +2247,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (id >= IDC_VIS_BASE + 1 && id <= IDC_VIS_BASE + 3) {
                 int l = id - IDC_VIS_BASE - 1;
                 g_vis[l] = !g_vis[l];
-                Repaint(g_hwndVis[l]);
+                RefreshControlVisuals();
                 Repaint(g_hwndCanvas);
                 return 0;
             }
