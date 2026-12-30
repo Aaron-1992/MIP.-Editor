@@ -1590,7 +1590,9 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             SelectObject(out, oldBuffer);
             DeleteObject(buffer);
         } else {
-            PixelFill(target, damaged, COL_CANVAS);
+            // Allocation failure is exceptional; clear the whole client area
+            // because BeginPaint has validated the complete update region.
+            PixelFill(target, rc, COL_CANVAS);
             if (buffer) DeleteObject(buffer);
         }
         if (out) DeleteDC(out);
